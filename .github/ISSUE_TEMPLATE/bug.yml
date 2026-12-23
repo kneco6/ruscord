@@ -1,0 +1,24 @@
+name: Something is broken
+description: A plugin, the installer or Discord with Ruscord doesn't work
+labels: [bug]
+body:
+  - type: markdown
+    attributes: { value: "🤖 Ruscord was made with AI, and your bug will be worked on with AI too. The clearer the report, the better the chance of a fix. Everything you write here is public." }
+  - type: textarea
+    id: what
+    attributes: { label: What happened?, description: What you clicked, what you expected, and what you got instead. Screenshots help. Hide names and messages of other people. }
+    validations: { required: true }
+  - type: input
+    id: plugin
+    attributes: { label: Which plugin?, placeholder: ImageZoom, or the installer }
+  - type: input
+    id: version
+    attributes: { label: Versions, description: "Settings → Ruscord → About shows both.", placeholder: "Ruscord 0.1.0, Discord 2.0.101989" }
+    validations: { required: true }
+  - type: dropdown
+    id: without
+    attributes: { label: Does it also happen without Ruscord?, options: ["No", "Yes", "I don't know"] }
+    validations: { required: true }
+  - type: textarea
+    id: log
+    attributes: { label: Log, description: "Optional. The end of %LOCALAPPDATA%\\Ruscord\\logs\\ruscord.log. Read it first and remove what is private, such as your Windows name.", render: text }

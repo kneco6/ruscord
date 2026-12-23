@@ -1,0 +1,23 @@
+[package]
+name = "ruscord-hook"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Verified inline detours for Ruscord (Windows x64)"
+
+[dependencies]
+iced-x86 = { version = "1", default-features = false, features = ["std", "decoder", "encoder", "block_encoder"] }
+
+[dependencies.windows-sys]
+version = "0.59"
+features = [
+  "Win32_Foundation",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Memory",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+]
+
+[dev-dependencies.windows-sys]
+version = "0.59"
+features = ["Win32_Security", "Win32_System_LibraryLoader"]
