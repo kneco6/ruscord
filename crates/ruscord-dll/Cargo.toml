@@ -1,0 +1,46 @@
+[package]
+name = "ruscord-dll"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "The Ruscord mod, loaded into Discord Phoenix"
+
+[lib]
+name = "ruscord"
+crate-type = ["cdylib", "rlib"]
+
+[[test]]
+name = "restart"
+# It plays several programs, so it needs its own main function.
+harness = false
+
+[dependencies]
+ruscord-hook = { path = "../ruscord-hook" }
+ruscord-scan = { path = "../ruscord-scan" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+ruscord-scan = { path = "../ruscord-scan", features = ["test-support"] }
+
+[dependencies.windows-sys]
+version = "0.59"
+features = [
+  "Win32_Foundation",
+  "Win32_Networking_WinHttp",
+  "Win32_Security",
+  "Win32_System_SystemInformation",
+  "Win32_System_SystemServices",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Kernel",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Threading",
+  "Win32_System_Time",
+  "Win32_System_Memory",
+  "Win32_UI_Shell",
+  "Win32_Graphics_Gdi",
+  "Win32_UI_HiDpi",
+  "Win32_Globalization",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_WindowsAndMessaging",
+]

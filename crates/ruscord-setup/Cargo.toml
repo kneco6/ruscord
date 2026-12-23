@@ -1,0 +1,73 @@
+[package]
+name = "ruscord-setup"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Installs, repairs and uninstalls Ruscord"
+
+[lib]
+name = "ruscord_setup"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ruscord"
+
+[[bin]]
+name = "RuscordInstaller"
+path = "src/main.rs"
+
+[[bin]]
+name = "window-shots"
+
+[dependencies]
+ruscord-launcher = { path = "../ruscord-launcher" }
+ruscord-scan = { path = "../ruscord-scan" }
+ruscord-update = { path = "../ruscord-update" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# For the shell link COM interfaces only, which windows-sys does not have.
+# 0.58 shares windows-targets 0.52 with windows-sys 0.59.
+[dependencies.windows]
+version = "0.58"
+features = [
+  "Win32_Foundation",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Variant",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_PropertiesSystem",
+  "Win32_UI_WindowsAndMessaging",
+]
+
+[dependencies.windows-sys]
+version = "0.59"
+features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Dwm",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_GdiPlus",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_Storage_Xps",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Environment",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Registry",
+  "Win32_System_Threading",
+  "Win32_UI_Accessibility",
+  "Win32_UI_Controls",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+]
+
+[dev-dependencies]
+ruscord-scan = { path = "../ruscord-scan", features = ["test-support"] }
+
+[build-dependencies]
+# Writes the manifest into the exe without windres, which the pinned GNU toolchain lacks.
+embed-manifest = "1.5.1"
