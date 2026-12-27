@@ -37,21 +37,36 @@ impl InfoWindow {
     }
 }
 
+/// What it does, and why it does not run.
+fn about(d: &Draw, plugin: &Plugin, problem: Option<&str>) -> El {
+    let mut top = vec![d.text(Style::Body, Color::Default, plugin.description)];
+    top.extend(problem.map(|p| d.text(Style::Small, Color::Bad, p)));
+    top.extend(plugin.notice.map(|n| d.card(Some(Color::Card), 12.0, 8.0, d.text(Style::Body, Color::Default, n))));
+    d.column(12.0, top)
+}
+
+fn authors(d: &Draw, plugin: &Plugin) -> El {
+    let mut authors = vec![d.text(Style::Title, Color::Strong, "Authors")];
+    for (n, o) in plugin.origin.all().enumerate() {
+        let what = match n {
+            _ if o.is_custom() => "Made by",
+            0 => "Original by",
+            _ => "Also after the one by",
+        };
+        authors.push(d.text(Style::Body, Color::Default, &format!("{what} {}.", o.by())));
+        // Not to click: what opens a link in Discord wants the window, and
+        // Discord does not tell a dialog which one it is in.
+        authors.extend((!o.source.is_empty()).then(|| d.text(Style::Small, Color::Subtle, o.source)));
+    }
+    if !plugin.origin.is_custom() {
+        authors.push(d.text(Style::Body, Color::Default, "Thank you for the idea and all the work!"));
+    }
+    d.column(8.0, authors)
+}
+
 impl Content for InfoWindow {
     fn draw(&mut self, d: &Draw) -> El {
-        let mut top = vec![d.text(Style::Body, Color::Default, self.plugin.description)];
-        top.extend(self.problem.map(|p| d.text(Style::Small, Color::Bad, p)));
-        top.extend(self.plugin.notice.map(|n| d.card(Some(Color::Card), 12.0, 8.0, d.text(Style::Body, Color::Default, n))));
-        let mut authors = vec![d.text(Style::Title, Color::Strong, "Authors")];
-        for (n, o) in self.plugin.origin.all().enumerate() {
-            let what = if n == 0 { "Original by" } else { "Also after the one by" };
-            authors.push(d.text(Style::Body, Color::Default, &format!("{what} {}.", o.by())));
-            // Not to click: what opens a link in Discord wants the window, and
-            // Discord does not tell a dialog which one it is in.
-            authors.push(d.text(Style::Small, Color::Subtle, o.source));
-        }
-        authors.push(d.text(Style::Body, Color::Default, "Thank you for the idea and all the work!"));
-        d.column(24.0, vec![d.column(12.0, top), d.column(8.0, authors)])
+        d.column(24.0, vec![about(d, self.plugin, self.problem), authors(d, self.plugin)])
     }
 
     fn on(&mut self, _: Event, _: &Place) -> After {
@@ -59,8 +74,11 @@ impl Content for InfoWindow {
     }
 }
 
+/// Its card has only the gear, so this window also tells what `InfoWindow` does.
 pub struct PluginWindow {
     plugin: &'static Plugin,
+    /// Why it does not run.
+    problem: Option<&'static str>,
     /// Unique in Discord's window, one for each option.
     ids: &'static [&'static str],
     controls: Controls,
@@ -86,9 +104,9 @@ const LESS: u64 = 3 << 32;
 const MORE: u64 = 4 << 32;
 
 impl PluginWindow {
-    pub fn new(plugin: &'static Plugin, ids: &'static [&'static str], controls: Controls, save: Save) -> PluginWindow {
+    pub fn new(plugin: &'static Plugin, problem: Option<&'static str>, ids: &'static [&'static str], controls: Controls, save: Save) -> PluginWindow {
         let states = plugin.options.iter().map(|_| State::default()).collect();
-        PluginWindow { plugin, ids, controls, save, open: None, states }
+        PluginWindow { plugin, problem, ids, controls, save, open: None, states }
     }
 
     /// Ready to open.
@@ -232,7 +250,8 @@ unsafe fn read(message: *const Message, vtable: *const VTable) -> Option<Event> 
 
 impl Content for PluginWindow {
     fn draw(&mut self, d: &Draw) -> El {
-        d.column(20.0, self.plugin.options.iter().enumerate().map(|(n, opt)| self.option(d, n, opt)).collect())
+        let options = d.column(20.0, self.plugin.options.iter().enumerate().map(|(n, opt)| self.option(d, n, opt)).collect());
+        d.column(24.0, vec![about(d, self.plugin, self.problem), options, authors(d, self.plugin)])
     }
 
     fn on(&mut self, event: Event, place: &Place) -> After {
@@ -308,7 +327,7 @@ mod tests {
     fn with(options: Vec<&'static Opt>) -> PluginWindow {
         let plugin = Plugin { id: "x", name: "X", origin: Origin::TEST, description: "Does x.", needs: &[], notice: None, options: options.leak(), start: |_| Ok(()), status: None };
         let controls = Controls { switch_row: Some(switch_row), field: Some(field::tests::parts_with(field)) };
-        PluginWindow::new(Box::leak(Box::new(plugin)), IDS, controls, save)
+        PluginWindow::new(Box::leak(Box::new(plugin)), None, IDS, controls, save)
     }
 
     fn drawn(w: &mut PluginWindow) -> String {
@@ -368,12 +387,18 @@ mod tests {
         in_order(&info(Origin::TEST, Some("Tells x."), Some("Could not start.")), &["\"Does x.\"", "ink=cb \"Could not start.\"", "\"Tells x.\"", FIRST[0]]);
         static SECOND: Origin = Origin::better_discord("https://github.com/z", &["Cy"]);
         in_order(&info(Origin::TEST.and(&SECOND), None, None), &[FIRST[1], FIRST[2], "\"Also after the one by Cy, for BetterDiscord.\"", "\"https://github.com/z\"", THANKS]);
+        let custom = info(Origin::custom("https://a.b", &["Di"]), None, None);
+        in_order(&custom, &[FIRST[0], "\"Made by Di.\"", "\"https://a.b\""]);
+        assert!(!custom.contains("Original") && !custom.contains(THANKS), "{custom}");
+        assert!(!info(Origin::custom("", &["Di"]), None, None).contains("\"\""), "no empty line without a link");
     }
 
     #[test]
-    fn the_settings_are_only_the_options() {
-        let all = drawn(&mut window());
-        assert!(!["Authors", "Original", "Does x.", "github"].iter().any(|no| all.contains(no)), "{all}");
+    fn the_settings_also_tell_what_the_information_does() {
+        let mut w = window();
+        w.problem = Some("Could not start.");
+        in_order(&drawn(&mut w), &["\"Does x.\"", "ink=cb \"Could not start.\"", "\"Log\"", "\"Ignore\"", "\"Authors\"", "\"Original by Ann and Bo, for Vencord.\""]);
+        assert!(!drawn(&mut window()).contains("ink=cb"));
         let (settings, info) = (window().window(), InfoWindow { plugin: window().plugin, problem: None }.window());
         assert_eq!([settings.title(), info.title()], ["X Settings", "X"]);
     }

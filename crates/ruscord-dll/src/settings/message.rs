@@ -16,14 +16,28 @@ pub enum Action {
     Restart,
     /// Lists only some of the plugins.
     Show(Filter),
-    /// Opens or closes the list of filters.
-    Choose,
+    /// Lists only the plugins with this tag, see `plugins::tags`. 0 is all.
+    Tag(usize),
+    /// Opens or closes one of the lists to choose from.
+    Choose(List),
+    /// Turns on every plugin that can be, or turns all of them off.
+    All(bool),
+    /// Shows the folder for the person's own plugins.
+    OpenPluginsFolder,
+    /// Looks for new plugins and changed choices.
+    Reload,
     /// Opens what is to be known about the plugin with this index.
     Info(usize),
     /// Opens the options of the plugin with this index.
     Window(usize),
     /// Turns the plugin with this index off, if it is paused.
     KeepOff(usize),
+    /// Looks for a new version of Ruscord.
+    LookForUpdate,
+    /// Downloads the one that was found.
+    Update,
+    /// Shows the page about it.
+    WhatsNew,
     /// Flips the option with this number, in the window of its plugin.
     Option(usize),
 }
@@ -37,15 +51,26 @@ pub enum Filter {
     Off,
 }
 
+/// The lists of the Plugins page that one chooses from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum List {
+    Filters,
+    Tags,
+}
+
+/// How many actions have no number.
+const SINGLE: usize = 14;
+/// How many kinds have one.
+const KINDS: usize = 6;
+
 /// Rust's `RcBox` as Discord's build lays it out, with one data word.
 #[repr(C)]
 pub struct Message {
     /// Discord counts without atomics, and we count only on its UI thread.
     strong: AtomicUsize,
     weak: AtomicUsize,
-    /// 0 opens the log folder, 1 to 3 are the filters, 4 is their list, and 5
-    /// restarts.
-    /// Above that, five kinds take turns, each with its number.
+    /// Below `SINGLE`, one action each. From there on the kinds take turns,
+    /// each with its number.
     action: usize,
 }
 
@@ -58,13 +83,22 @@ impl Message {
             Action::Show(Filter::All) => 1,
             Action::Show(Filter::On) => 2,
             Action::Show(Filter::Off) => 3,
-            Action::Choose => 4,
+            Action::Choose(List::Filters) => 4,
             Action::Restart => 5,
-            Action::Toggle(plugin) => 5 * plugin + 6,
-            Action::Info(plugin) => 5 * plugin + 7,
-            Action::Window(plugin) => 5 * plugin + 8,
-            Action::Option(number) => 5 * number + 9,
-            Action::KeepOff(plugin) => 5 * plugin + 10,
+            Action::LookForUpdate => 6,
+            Action::Update => 7,
+            Action::WhatsNew => 8,
+            Action::Choose(List::Tags) => 9,
+            Action::All(true) => 10,
+            Action::All(false) => 11,
+            Action::OpenPluginsFolder => 12,
+            Action::Reload => 13,
+            Action::Toggle(plugin) => KINDS * plugin + SINGLE,
+            Action::Info(plugin) => KINDS * plugin + SINGLE + 1,
+            Action::Window(plugin) => KINDS * plugin + SINGLE + 2,
+            Action::Option(number) => KINDS * number + SINGLE + 3,
+            Action::KeepOff(plugin) => KINDS * plugin + SINGLE + 4,
+            Action::Tag(number) => KINDS * number + SINGLE + 5,
         };
         let mut all = ALL.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(m) = all.iter().find(|m| m.action == action) {
@@ -132,11 +166,19 @@ impl Carried {
             1 => Action::Show(Filter::All),
             2 => Action::Show(Filter::On),
             3 => Action::Show(Filter::Off),
-            4 => Action::Choose,
+            4 => Action::Choose(List::Filters),
             5 => Action::Restart,
+            6 => Action::LookForUpdate,
+            7 => Action::Update,
+            8 => Action::WhatsNew,
+            9 => Action::Choose(List::Tags),
+            10 => Action::All(true),
+            11 => Action::All(false),
+            12 => Action::OpenPluginsFolder,
+            13 => Action::Reload,
             n => {
-                let kinds = [Action::Toggle, Action::Info, Action::Window, Action::Option, Action::KeepOff];
-                kinds[(n - 6) % 5]((n - 6) / 5)
+                let kinds: [fn(usize) -> Action; KINDS] = [Action::Toggle, Action::Info, Action::Window, Action::Option, Action::KeepOff, Action::Tag];
+                kinds[(n - SINGLE) % KINDS]((n - SINGLE) / KINDS)
             }
         })
     }
@@ -167,9 +209,10 @@ mod tests {
     #[test]
     fn every_action_has_one_message_that_leads_back_to_it() {
         let filters = [Filter::All, Filter::On, Filter::Off].map(Action::Show);
-        let numbered = [0, 1, 7].map(|n| [Action::Toggle(n), Action::Info(n), Action::Window(n), Action::Option(n), Action::KeepOff(n)]);
-        let others = [Action::OpenLogFolder, Action::Choose, Action::Restart];
-        for a in filters.into_iter().chain(others).chain(numbered.concat()) {
+        let numbered = [0, 1, 7].map(|n| [Action::Toggle(n), Action::Info(n), Action::Window(n), Action::Option(n), Action::KeepOff(n), Action::Tag(n)]);
+        let others = [Action::OpenLogFolder, Action::Restart, Action::LookForUpdate, Action::Update, Action::WhatsNew, Action::OpenPluginsFolder, Action::Reload];
+        let pairs = [Action::Choose(List::Filters), Action::Choose(List::Tags), Action::All(true), Action::All(false)];
+        for a in filters.into_iter().chain(others).chain(pairs).chain(numbered.concat()) {
             let carried = Carried { message: Message::of(a), vtable: &VTABLE };
             assert!(std::ptr::eq(carried.message, Message::of(a)));
             assert_eq!(unsafe { carried.action() }, Some(a));

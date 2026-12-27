@@ -169,11 +169,15 @@ fn extra_label(e: Extra) -> &'static str {
     }
 }
 
+fn repair_label(v: &View) -> &'static str {
+    if v.updates { "U&pdate" } else { "&Repair" }
+}
+
 /// Label of a button at the bottom, and whether it can be pressed. While a
 /// question is open they are its answers.
 fn bottom(v: &View, i: usize) -> (&'static str, bool) {
     match v.question.map(|q| q.answers()[i]) {
-        None => [("&Install", v.install), ("&Repair", v.repair), ("&Uninstall", v.uninstall)][i],
+        None => [("&Install", v.install), (repair_label(v), v.repair), ("&Uninstall", v.uninstall)][i],
         Some(None) => ("", false),
         Some(Some(Answer::Cancel)) => ("&Cancel", true),
         Some(Some(Answer::Quit)) => ("&Quit Discord", true),
@@ -838,7 +842,7 @@ impl Window {
                 LINE => ("Static", v.line.as_str(), true),
                 NOTE => ("Static", TERMS, true),
                 INSTALL => ("Button", "&Install", v.install),
-                REPAIR => ("Button", "&Repair", v.repair),
+                REPAIR => ("Button", repair_label(&v), v.repair),
                 UNINSTALL => ("Button", "&Uninstall", v.uninstall),
                 _ => ("Button", "", true),
             };

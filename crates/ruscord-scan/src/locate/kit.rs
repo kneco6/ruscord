@@ -54,6 +54,8 @@ const OVERFLOW_HIDDEN: u64 = 2;
 const MIN_WIDTH_FROM_GAP: i64 = 0x40;
 const MIN_HEIGHT_FROM_GAP: i64 = 0x48;
 const FLEX_BASIS_FROM_GAP: i64 = 0x80;
+/// A length that is no part of the whole, 0 %.
+const NO_PART: u64 = 2;
 /// Padding right, bottom, top and left, as they are written.
 const PADDING_FROM_GAP: [i64; 4] = [-0x20, -0x10, -8, -0x18];
 const RADIUS_FROM_GAP: i64 = -0x88;
@@ -287,12 +289,14 @@ impl Kit {
                         && shrink.constant() == (grow.offset + 8, 8, Some(1))
                         && (basis.offset, basis.size) == (y + FLEX_BASIS_FROM_GAP, 8))
             });
+            // It starts from nothing. `flex_auto` is the same but starts from what
+            // is inside, so parts of a row would differ in width.
             put(out, "kit.flex_1", &|s| {
                 matches!(s, [grow, shrink, basis]
-                    if matches!((grow.value, basis.value), (Value::Reg(_), Value::Reg(_)))
+                    if matches!(grow.value, Value::Reg(_))
                         && (grow.size, shrink.size, shrink.value) == (8, 8, grow.value)
                         && shrink.offset == grow.offset + 8
-                        && (basis.offset, basis.size) == (y + FLEX_BASIS_FROM_GAP, 8))
+                        && basis.constant() == (y + FLEX_BASIS_FROM_GAP, 8, Some(NO_PART)))
             });
             put(out, "kit.padding", &|s| {
                 s.iter().map(|s| (s.offset, s.size)).eq(PADDING_FROM_GAP.map(|at| (y + at, 8)))
@@ -559,8 +563,8 @@ pub(super) mod tests {
         i.func("min_height", min_height(&[0x0F, 0x28, 0xF1])); // movaps xmm6,xmm1
         i.func("min_height_full", min_height(&[0x90]));
         i.func("flex_none", setter(vec![qword(0x58, 1), qword(0x60, 1), rcx(GAP + 0x80)]));
-        i.func("flex_auto", setter(vec![b(ONE), rcx(0x58), rcx(0x60), qword(GAP + 0x80, 2)]));
-        i.func("flex_1", setter(vec![b(ONE), rcx(0x58), rcx(0x60), rcx(GAP + 0x80)]));
+        i.func("flex_auto", setter(vec![b(ONE), rcx(0x58), rcx(0x60), rcx(GAP + 0x80)]));
+        i.func("flex_1", setter(vec![b(ONE), rcx(0x58), rcx(0x60), qword(GAP + 0x80, 2)]));
         i.func("padding", setter([0x20, 0x10, 8, 0x18].map(|at| rcx(GAP - at)).to_vec()));
         i.func("padding_x", setter(vec![rcx(GAP - 8), rcx(GAP - 0x18)]));
         i.func("rounded", setter(sides(GAP - 0x88)));
@@ -731,7 +735,7 @@ pub(super) mod tests {
         i.func("padding", setter([0x20, 0x10, 8].map(|at| rcx(GAP - at)).to_vec()));
         i.func("rounded", setter(sides(GAP - 0x88)[..6].to_vec()));
         i.func("border_width", setter(sides(GAP - 0xA0)));
-        i.func("flex_1", setter(vec![rcx(0x58), rcx(0x60), rcx(GAP + 0x80)])); // by what?
+        i.func("flex_1", setter(vec![rcx(0x58), rcx(0x60), qword(GAP + 0x80, 2)])); // by what?
         let r = i.locate();
         for role in &HELPERS[5..9] {
             assert_eq!(r.status(role), Missing, "{role}");

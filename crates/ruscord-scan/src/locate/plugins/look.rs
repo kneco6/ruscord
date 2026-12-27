@@ -42,7 +42,7 @@ const SEARCH: &[&str; 3] = &["look.search_new", "look.search_on_clear", "look.se
 pub(super) const AREA: Area = Area {
     roles: &["look.border_color", "look.press", SEARCH[0], SEARCH[1], SEARCH[2]],
     strings: &[FRAME, ENTER, SEARCH_ID, STRONG],
-    icons: &["Settings"],
+    icons: &["Folder", "Refresh", "Settings"],
     find: Find::Now(find),
 };
 
@@ -57,6 +57,8 @@ pub(super) const EXPECTED: Expected = Expected {
     ],
     leaves: &[],
     constants: &[
+        ("icon.Folder", 0x134),
+        ("icon.Refresh", 0x213),
         ("icon.Settings", 0x22A),
         ("look.search_change", 0x14113898),
         ("theme.border_subtle", 0x1B4),

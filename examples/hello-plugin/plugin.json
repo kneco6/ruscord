@@ -1,0 +1,9 @@
+{
+  "id": "hello",
+  "name": "Hello",
+  "description": "Writes a line to Ruscord's log when Discord starts.",
+  "author": "Your name",
+  "tags": ["Example"],
+  "dll": "hello_plugin.dll",
+  "interface": 1
+}

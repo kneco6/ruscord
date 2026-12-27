@@ -38,6 +38,8 @@
 //! or Esc. It has places for messages at Enter, focus and its loss, which stay
 //! empty, so Enter, Shift+Enter, Tab and leaving it send nothing.
 
+pub mod outside;
+
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::MaybeUninit;
@@ -172,6 +174,9 @@ pub enum Style {
     Title = 0x06,
     /// 24 high
     BigTitle = 0x08,
+    /// 12 high
+    Tiny = 0x0C,
+    TinyMedium = 0x0D,
     /// 14 high
     Small = 0x0F,
     SmallMedium = 0x10,
@@ -338,7 +343,7 @@ type Tooltip = unsafe extern "C-unwind" fn(El, *mut SmolStr, usize, usize, usize
 /// What gives an element another background while the pointer is on it, in the
 /// steps of Discord's own, which knows only one colour.
 #[derive(Clone, Copy)]
-struct Hover {
+pub struct Hover {
     fields: unsafe extern "C-unwind" fn(*mut El) -> *mut c_void,
     /// Writes a style with nothing in it.
     style: unsafe extern "C-unwind" fn(*mut Look) -> *mut Look,
@@ -514,6 +519,8 @@ struct Bare {
 struct Slides {
     on_drag: Plain,
     on_bounds: Plain,
+    /// Sliders do without it.
+    on_hover: Option<Plain>,
     /// The vtable of what it says.
     event: usize,
 }
@@ -552,19 +559,6 @@ pub fn init(host: &Host) -> Result<(), String> {
         };
         // SAFETY: as above.
         unsafe { Some(Scrolls { mode, scroll_y: host.call("modal.scroll_y").ok()?, min_height: host.call("kit.min_height").ok()?, bars: bars() }) }
-    };
-    let hover = || {
-        at("modal.hover_size").ok().filter(|&size| size <= size_of::<Look>())?;
-        // SAFETY: the types are those of the functions.
-        unsafe {
-            Some(Hover {
-                fields: host.call("modal.hover_fields").ok()?,
-                style: host.call("modal.hover_style").ok()?,
-                tint: host.call("modal.hover_tint").ok()?,
-                underline: host.call("modal.hover_underline").ok(),
-                set: host.call("modal.hover_set").ok()?,
-            })
-        }
     };
     // SAFETY: the types are those of the functions.
     let border = unsafe { host.call("kit.border_width").ok().zip(host.call("look.border_color").ok()) };
@@ -615,7 +609,7 @@ pub fn init(host: &Host) -> Result<(), String> {
             max_height: at("modal.max_height").ok().filter(|&at| at + 8 <= size),
             slides: Slides::of(host).ok(),
             scrolls: scrolls(),
-            hover: hover(),
+            hover: Hover::load(host).ok(),
             one_line: host.call("lists.truncate").ok(),
             border,
             tooltip: host.call("format-bar.tooltip").ok(),
@@ -1161,6 +1155,7 @@ impl Slides {
         Ok(Slides {
             on_drag: host.call("slider.on_drag")?,
             on_bounds: host.call("slider.on_bounds")?,
+            on_hover: host.call("slider.on_hover").ok(),
             event: host.base + host.constant("slider.event")? as usize,
         })
     }
@@ -1259,7 +1254,31 @@ unsafe fn slid(inner: *const RefCell<Sliding>, message: *const Shared) -> Shared
 }
 
 impl Hover {
-    unsafe fn on(&self, el: El, color: u32) -> El {
+    /// What it needs besides the constant `modal.hover_size`.
+    pub const NEEDS: &[&str] = &["modal.hover_fields", "modal.hover_style", "modal.hover_tint", "modal.hover_set"];
+
+    pub fn load(host: &Host) -> Result<Hover, String> {
+        if host.constant("modal.hover_size")? as usize > size_of::<Look>() {
+            return Err("modal.hover_size is more than there is room for".into());
+        }
+        // SAFETY: the types are those of the functions.
+        unsafe {
+            Ok(Hover {
+                fields: host.call("modal.hover_fields")?,
+                style: host.call("modal.hover_style")?,
+                tint: host.call("modal.hover_tint")?,
+                underline: host.call("modal.hover_underline").ok(),
+                set: host.call("modal.hover_set")?,
+            })
+        }
+    }
+
+    /// Gives `el` this background while the pointer is on it.
+    ///
+    /// # Safety
+    ///
+    /// `el` must be a page part that nobody else has.
+    pub unsafe fn on(&self, el: El, color: u32) -> El {
         self.with(el, |out, empty| (self.tint)(out, empty, color))
     }
 
@@ -1557,16 +1576,18 @@ impl Draw<'_> {
     /// `None` if the address is not on Discord's own server for pictures.
     pub fn picture(&self, url: &str, width: f32, height: f32, corners: f32) -> Option<El> {
         const FROM: &str = "https://cdn.discordapp.com/";
-        if !url.starts_with(FROM) {
-            return None;
-        }
+        url.starts_with(FROM).then(|| self.any_picture(url, width, height, corners))
+    }
+
+    /// The caller has checked the address.
+    fn any_picture(&self, url: &str, width: f32, height: f32, corners: f32) -> El {
         let d = self.discord;
         let mut picture = MaybeUninit::<Picture>::uninit();
         unsafe {
             let at = picture.as_mut_ptr();
             (d.picture)(at, url.as_ptr(), url.len(), self.px(width), self.px(height));
             ((at as *mut u8).add(d.radius) as *mut f32).write(self.px(corners));
-            Some((d.add_picture)((d.flex_none)((d.el)()), at))
+            (d.add_picture)((d.flex_none)((d.el)()), at)
         }
     }
 
@@ -1825,7 +1846,7 @@ pub(crate) mod tests {
             make(format!(concat!("{} ", stringify!($name), "=", $f), take(e), v))
         })* };
     }
-    plain!(dots flex col min0 fixed pointer center middle full drag bounds);
+    plain!(dots flex col min0 fixed pointer center middle full drag bounds hover);
     with!(line f32, "{}"; line_ink u32, "{:x}"; low f32, "{}"; gap f32, "{}"; w f32, "{}"; h f32, "{}"; pad f32, "{}"; round f32, "{}"; ink u32, "{:x}"; bg u32, "{:x}"; style u16, "{:x}";);
 
     unsafe extern "C-unwind" fn tooltip(e: El, t: *mut SmolStr, a: usize, b: usize, c: usize) -> El {
@@ -1923,6 +1944,9 @@ pub(crate) mod tests {
         if table == (&raw const SLIDES).cast() {
             SLIDER.set(handler.cast());
             return make(format!("{} slides", take(e)));
+        }
+        if let Some(name) = outside::name_of(map) {
+            return make(format!("{} watch:{name}", take(e)));
         }
         assert_eq!(table, (&raw const MAPS).cast());
         make(format!("{} map", take(e)))
@@ -2030,6 +2054,16 @@ pub(crate) mod tests {
     /// Two parts of Discord have the same event, each with its own vtable.
     static SLID: AnyTable = AnyTable(0, 0x14, 4, slid_id);
     static SLID_TOO: AnyTable = AnyTable(1, 0x14, 4, slid_id);
+    /// What an element tells about the pointer, and the vtable for it.
+    pub(crate) fn message(what: u8, flag: u8, place: [u32; 4]) -> impl Sized {
+        let mut said = Slid { counters: [1, 1], what, place };
+        // SAFETY: the byte behind `what` is only there to fill the room.
+        unsafe { (&raw mut said.what).add(1).write(flag) };
+        said
+    }
+    pub(crate) fn message_table() -> *const c_void {
+        (&raw const SLID_TOO).cast()
+    }
     static EVENT_ID: [u8; 16] = [3; 16];
     unsafe extern "C-unwind" fn event_id(out: *mut u8, _: *const c_void) -> *mut u8 {
         out.write_bytes(3, 16);
@@ -2058,7 +2092,7 @@ pub(crate) mod tests {
             flex_none: fixed, cursor_pointer: pointer, items_center: center, justify_center: middle, full_width: full, gap, width: w,
             bare: Some(Bare { no_header: NO_HEADER, icon: put_icon }), max_height: Some(MOST), height: h, padding: pad, rounded: round, act: &raw const ACT as usize, event_id: EVENT_ID.as_ptr() as usize, size: SIZE, radius: RADIUS,
             colors: std::array::from_fn(|n| n * 4),
-            slides: Some(Slides { on_drag: drag, on_bounds: bounds, event: &raw const SLID as usize }),
+            slides: Some(Slides { on_drag: drag, on_bounds: bounds, on_hover: Some(hover), event: &raw const SLID as usize }),
             scrolls: Some(Scrolls { mode: MODE, scroll_y, min_height: low, bars: Some(BARS) }),
             hover: Some(Hover { fields, style: no_style, tint, underline: Some(underline), set: set_hover }),
             one_line: Some(dots),

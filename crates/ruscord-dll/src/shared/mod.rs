@@ -14,6 +14,7 @@ pub mod later;
 pub mod menus;
 pub mod modal;
 pub mod own_icons;
+pub mod panel_part;
 pub mod profiles;
 pub mod save;
 pub mod site_icon;

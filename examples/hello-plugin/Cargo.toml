@@ -1,0 +1,17 @@
+[package]
+name = "hello-plugin"
+version = "1.0.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "The smallest custom plugin for Ruscord"
+
+[lib]
+crate-type = ["cdylib"]
+
+# In a folder of your own, use this line instead:
+#   ruscord-plugin = { git = "https://github.com/kneco6/ruscord" }
+[dependencies]
+ruscord-plugin = { path = "../../crates/ruscord-plugin" }
+
+# Not part of Ruscord's own build.
+[workspace]

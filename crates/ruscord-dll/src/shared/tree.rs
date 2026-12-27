@@ -47,12 +47,26 @@ static PLACE: Place = Place { file: "ruscord", line: 1, column: 1 };
 /// Discord's functions. They take over what they are given, but not the key,
 /// the window and the app.
 pub struct Trees {
-    on_click: unsafe extern "C-unwind" fn(El, *const Message, *const MessageVtable) -> El,
+    on_click: OnClick,
     div: unsafe extern "C-unwind" fn(*mut Div, *const Place) -> *mut Div,
     div_child: unsafe extern "C-unwind" fn(*mut Div, *mut Div, *mut AnyEl) -> *mut Div,
     div_into: unsafe extern "C-unwind" fn(*mut AnyEl, *mut Div) -> *mut AnyEl,
     tree: unsafe extern "C-unwind" fn(*mut Tree, El) -> *mut Tree,
     host: TreeHost,
+}
+
+/// Makes an element send a message when it is clicked: `kit.on_click`, and
+/// `look.press` also for the keyboard.
+pub type OnClick = unsafe extern "C-unwind" fn(El, *const Message, *const MessageVtable) -> El;
+
+/// The same for a tree of Discord's own, whose listener knows only Discord's
+/// messages: whoever uses this must catch `word` before that one gets it.
+///
+/// # Safety
+///
+/// `el` must be a page part that nobody else has.
+pub unsafe fn sends(on_click: OnClick, el: El, word: u64) -> El {
+    on_click(el, Message::hand_over(word), &MESSAGE)
 }
 
 type TreeHost =
@@ -88,16 +102,11 @@ impl Trees {
     ///
     /// Only while Discord draws `row`, with its window and app. Takes over both.
     pub unsafe fn below(&self, row: AnyEl, el: El, id: &'static str, listen: &'static Listen, window: *mut c_void, app: *mut c_void) -> AnyEl {
-        let mut tree = MaybeUninit::<Tree>::uninit();
-        (self.tree)(tree.as_mut_ptr(), el);
-        let key = Key { tag: KEY_NAME, pad: [0; 7], name: SmolStr::new(id) };
-        let mut shown = MaybeUninit::<AnyEl>::uninit();
-        LISTENER.strong.fetch_add(1, Ordering::Relaxed);
-        (self.host)(shown.as_mut_ptr(), tree.as_mut_ptr(), &key, &LISTENER, listen, window, app);
-
+        let shown = self.alone(el, id, listen, window, app);
         let mut div = MaybeUninit::<Div>::uninit();
         (self.div)(div.as_mut_ptr(), &PLACE);
-        for mut child in [MaybeUninit::new(row), shown] {
+        for child in [row, shown] {
+            let mut child = MaybeUninit::new(child);
             let mut with = MaybeUninit::<Div>::uninit();
             (self.div_child)(with.as_mut_ptr(), div.as_mut_ptr(), child.as_mut_ptr());
             div = with;
@@ -106,11 +115,26 @@ impl Trees {
         (self.div_into)(out.as_mut_ptr(), div.as_mut_ptr());
         out.assume_init()
     }
+
+    /// Only `el`, as something that Discord can put where it wants.
+    ///
+    /// # Safety
+    ///
+    /// As for `below`.
+    pub unsafe fn alone(&self, el: El, id: &'static str, listen: &'static Listen, window: *mut c_void, app: *mut c_void) -> AnyEl {
+        let mut tree = MaybeUninit::<Tree>::uninit();
+        (self.tree)(tree.as_mut_ptr(), el);
+        let key = Key { tag: KEY_NAME, pad: [0; 7], name: SmolStr::new(id) };
+        let mut shown = MaybeUninit::<AnyEl>::uninit();
+        LISTENER.strong.fetch_add(1, Ordering::Relaxed);
+        (self.host)(shown.as_mut_ptr(), tree.as_mut_ptr(), &key, &LISTENER, listen, window, app);
+        shown.assume_init()
+    }
 }
 
 /// Rust's `RcBox` with one data word. Never freed: the first count is ours.
 #[repr(C)]
-struct Message {
+pub struct Message {
     strong: AtomicUsize,
     weak: AtomicUsize,
     word: u64,
@@ -134,7 +158,7 @@ impl Message {
 
 /// The vtable of Rust's `dyn Any`. Its address marks a message as ours.
 #[repr(C)]
-struct MessageVtable {
+pub struct MessageVtable {
     drop: usize,
     size: usize,
     align: usize,
@@ -165,6 +189,11 @@ impl Carried {
     /// It must be what Discord gives a listener.
     pub unsafe fn word(&self) -> Option<u64> {
         std::ptr::eq(self.vtable, &MESSAGE).then(|| (*self.message).word)
+    }
+
+    /// The message and its vtable, for `modal::outside::heard`.
+    pub fn parts(&self) -> (*const c_void, *const c_void) {
+        (self.message.cast(), self.vtable.cast())
     }
 }
 
@@ -229,7 +258,7 @@ pub mod testing {
         take(e.0[0] as El)
     }
 
-    unsafe extern "C-unwind" fn on_click(e: El, message: *const Message, vtable: *const MessageVtable) -> El {
+    pub unsafe extern "C-unwind" fn on_click(e: El, message: *const Message, vtable: *const MessageVtable) -> El {
         assert!((*message).strong.fetch_sub(1, Ordering::Relaxed) >= 2, "one count is Discord's, which it gives back");
         CLICKS.with_borrow_mut(|c| c.push(Carried { message, vtable }));
         e
@@ -275,9 +304,14 @@ pub mod testing {
     pub const WINDOW: usize = 0x77;
     pub const APP: usize = 0x88;
 
+    /// The message of the last element that was drawn, for a click on it.
+    pub fn clicked() -> Carried {
+        CLICKS.with_borrow_mut(|c| c.pop()).expect("something to click")
+    }
+
     /// Clicks the last element that was drawn, as Discord does.
     pub fn click() {
-        let message = CLICKS.with_borrow_mut(|c| c.pop()).expect("something to click");
+        let message = clicked();
         let listen = LISTENS.get().unwrap();
         unsafe { (listen.calls[2])((&raw const LISTENER.unused).cast(), &message, WINDOW as *mut c_void, APP as *mut c_void) }
     }

@@ -48,6 +48,11 @@ impl Pdata {
         (rva < f.end).then_some(f)
     }
 
+    /// Every entry, by address.
+    pub fn iter(&self) -> impl Iterator<Item = Func> + '_ {
+        self.entries.iter().copied()
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }

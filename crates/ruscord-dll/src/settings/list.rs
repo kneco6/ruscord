@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::sync::{Mutex, PoisonError};
 
-use super::draw::{Door, Note, Shown, Switch};
+use super::draw::{Button, Door, Lists, Note, Shown, Switch, Tag};
 use super::message::{Action, Filter};
 use super::model::PAGES;
 use super::pages::View;
@@ -14,6 +14,9 @@ pub struct PluginRow {
     pub index: usize,
     pub name: &'static str,
     pub description: &'static str,
+    pub tags: &'static [&'static str],
+    /// It is the person's own, from the plugins folder.
+    pub custom: bool,
     /// Unique on the page.
     pub switch_id: &'static str,
     /// Unique as well.
@@ -48,10 +51,21 @@ impl PluginRow {
 const NOT_AVAILABLE: &str = "Not available in this Discord version.";
 const NOT_STARTED: &str = "Could not start. The log says why.";
 const PAUSED: &str = "Paused: its internet warning changed.";
+const PAUSED_CUSTOM: &str = "Paused: its file changed since you turned it on.";
+
+/// Beside the heading.
+const BUTTONS: [[Button; 2]; 2] = [
+    [
+        Button { text: "Enable All", icon: None, action: Action::All(true), id: "ruscord-enable-all", main: false },
+        Button { text: "Disable All", icon: None, action: Action::All(false), id: "ruscord-disable-all", main: false },
+    ],
+    [
+        Button { text: "Plugins Folder", icon: Some("icons/Folder.svg"), action: Action::OpenPluginsFolder, id: "ruscord-plugins-folder", main: false },
+        Button { text: "Reload", icon: Some("icons/Refresh.svg"), action: Action::Reload, id: "ruscord-reload", main: false },
+    ],
+];
 
 /// The card at the top, for each state of things.
-const MANAGE: Shown =
-    Shown::Notice { warns: false, title: "Plugin Management", text: "Turn on what you like. Changes apply the next time Discord starts.", restart: false };
 const LEAVES: Shown = Shown::Notice { warns: true, title: "Discord restarts", text: "It comes back in a moment.", restart: false };
 const fn crashed(restart: bool) -> Shown {
     Shown::Notice { warns: true, title: "Discord crashed", text: "Plugins were left off after a crash. Restart Discord to try again.", restart }
@@ -71,7 +85,7 @@ fn restart(plugins: &[&str], button: bool) -> Shown {
 }
 
 /// `None` if no plugin is paused.
-fn pauses(plugins: &[&str], switches: bool) -> Option<Shown> {
+fn pauses(plugins: &[&str], custom: bool, switches: bool) -> Option<Shown> {
     let names = match plugins {
         [] => return None,
         [one] => one.to_string(),
@@ -79,6 +93,8 @@ fn pauses(plugins: &[&str], switches: bool) -> Option<Shown> {
         _ => format!("{} and {} more", plugins[..NAMED].join(", "), plugins.len() - NAMED),
     };
     let (why, ask) = match plugins.len() {
+        1 if custom => ("is paused: what you agreed to has changed.", " Turn it on again to use it."),
+        _ if custom => ("are paused: what you agreed to has changed.", " Turn them on again to use them."),
         1 => ("is paused: its internet warning changed.", " Turn it on again to use it."),
         _ => ("are paused: their internet warnings changed.", " Turn them on again to use them."),
     };
@@ -88,7 +104,7 @@ fn pauses(plugins: &[&str], switches: bool) -> Option<Shown> {
 
 /// Leaks a text once, however often it is drawn. There are only as many as
 /// what the person tried.
-fn kept(text: String) -> &'static str {
+pub(super) fn kept(text: String) -> &'static str {
     static ALL: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
     let mut all = ALL.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(known) = all.get(text.as_str()) {
@@ -129,6 +145,30 @@ pub struct State<'a> {
     /// or have options that only count from a start on.
     pub changed: &'a [&'static str],
     pub restart: CanRestart,
+    /// What the last reload found.
+    pub found: Option<&'static str>,
+}
+
+/// Below the heading.
+fn summary(rows: &[PluginRow], clicks: Clicks, found: Option<&str>) -> &'static str {
+    let on = rows.iter().filter(|r| r.on && r.available).count();
+    let gear = if clicks.windows { " The gear opens the settings of a plugin." } else { "" };
+    let found = found.map(|f| format!(" {f}")).unwrap_or_default();
+    kept(format!("{on} of {} are on.{gear}{found}", rows.len()))
+}
+
+/// The tags of all plugins, sorted. Leaks each set of them once.
+fn tags(rows: &[PluginRow]) -> &'static [Tag] {
+    static ALL: Mutex<BTreeSet<&'static [Tag]>> = Mutex::new(BTreeSet::new());
+    let names: BTreeSet<&'static str> = rows.iter().flat_map(|r| r.tags.iter().copied()).collect();
+    let tags: Vec<Tag> = names.into_iter().map(|name| Tag { name, id: kept(format!("ruscord-tag-{name}")) }).collect();
+    let mut all = ALL.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(known) = all.get(tags.as_slice()) {
+        return known;
+    }
+    let tags: &'static [Tag] = tags.leak();
+    all.insert(tags);
+    tags
 }
 
 /// Without switches the page only tells what is on: nobody would take the
@@ -138,20 +178,20 @@ pub fn page(rows: &[PluginRow], clicks: Clicks, state: State, view: &View) -> Ve
     let paused = |r: &PluginRow| r.paused && r.available;
     // Whatever is listed below.
     let names: Vec<_> = rows.iter().filter(|r| paused(r)).map(|r| r.name).collect();
-    let pauses = pauses(&names, clicks.switches);
+    let custom = rows.iter().any(|r| paused(r) && r.custom);
+    let pauses = pauses(&names, custom, clicks.switches);
     let top = match state {
         State { restart: CanRestart::Now, .. } => Some(LEAVES),
         State { after_crash: true, .. } => Some(crashed(button)),
-        State { changed: [], .. } => pauses.is_none().then_some(MANAGE),
+        State { changed: [], .. } => None,
         State { changed, .. } => Some(restart(changed, button)),
     };
-    let mut page = vec![Shown::Heading(PAGES[1])];
+    let buttons: &[_] = if clicks.links && clicks.switches { &BUTTONS } else { &[] };
+    let mut page = vec![Shown::Top { title: PAGES[1], text: summary(rows, clicks, state.found), buttons }];
     page.extend(top.into_iter().chain(pauses));
     if clicks.search || clicks.links {
-        page.push(Shown::Section("Filters"));
-        page.extend(clicks.search.then_some(Shown::Search));
-        page.extend(clicks.links.then_some(Shown::Filters { now: view.filter, open: view.choosing }));
-        page.push(Shown::Section("Plugins"));
+        let lists = clicks.links.then(|| Lists { filter: view.filter, tags: tags(rows), tag: view.tag, open: view.open });
+        page.push(Shown::Bar { search: clicks.search, lists });
     }
     let before = page.len();
     for r in rows.iter().filter(|r| wanted(r, view)) {
@@ -162,11 +202,12 @@ pub fn page(rows: &[PluginRow], clicks: Clicks, state: State, view: &View) -> Ve
             continue;
         }
         let description = problem.unwrap_or(r.description);
-        let info = clicks.windows.then_some(Door { action: Action::Info(r.index), id: r.info_id });
+        // One icon a card: the settings tell what the information does, too.
+        let info = (clicks.windows && !r.settings).then_some(Door { action: Action::Info(r.index), id: r.info_id });
         let settings = (clicks.windows && r.settings).then_some(Door { action: Action::Window(r.index), id: r.window_id });
         let switch = Switch { action: Action::Toggle(r.index), id: r.switch_id, name: r.name, description, on, enabled: r.available, info, settings };
         let note = if paused(r) {
-            Some(Note { text: PAUSED, off: clicks.links.then_some(Door { action: Action::KeepOff(r.index), id: r.off_id }) })
+            Some(Note { text: if r.custom { PAUSED_CUSTOM } else { PAUSED }, off: clicks.links.then_some(Door { action: Action::KeepOff(r.index), id: r.off_id }) })
         } else {
             r.notice.filter(|_| on).map(|text| Note { text, off: None })
         };
@@ -185,10 +226,11 @@ fn wanted(r: &PluginRow, view: &View) -> bool {
         Filter::On => on,
         Filter::Off => !on,
     };
+    let tag = view.tag.is_none_or(|tag| r.tags.contains(&tag));
     let search = view.search.trim().to_lowercase();
     // "BF" finds BetterFolders.
     let capitals: String = r.name.chars().filter(|c| c.is_uppercase()).collect();
-    filter && [r.name, &capitals, r.description].iter().any(|text| text.to_lowercase().contains(&search))
+    filter && tag && [r.name, &capitals, r.description].iter().any(|text| text.to_lowercase().contains(&search))
 }
 
 pub fn on_off(on: bool) -> &'static str {
@@ -202,12 +244,13 @@ pub fn on_off(on: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::message::List;
 
     const ALL: Clicks = Clicks { switches: true, links: true, search: true, windows: false };
     const NONE: Clicks = Clicks { switches: false, links: false, search: false, windows: false };
 
     fn row(name: &'static str, on: bool, available: bool) -> PluginRow {
-        PluginRow { index: 3, name, description: "Does x.", switch_id: "ruscord-switch-x", info_id: "ruscord-info-x", window_id: "ruscord-window-x", off_id: "ruscord-off-x", settings: false, on, available, paused: false, failed: false, notice: None }
+        PluginRow { index: 3, name, description: "Does x.", tags: &["Chat"], custom: false, switch_id: "ruscord-switch-x", info_id: "ruscord-info-x", window_id: "ruscord-window-x", off_id: "ruscord-off-x", settings: false, on, available, paused: false, failed: false, notice: None }
     }
 
     fn card(name: &'static str, on: bool, enabled: bool, description: &'static str) -> Shown {
@@ -217,27 +260,60 @@ mod tests {
     /// The page without any filter, and only the plugins on it.
     fn plugins(rows: &[PluginRow], clicks: Clicks) -> Vec<Shown> {
         let page = page(rows, clicks, State::default(), &View::default());
-        let start = page.iter().rposition(|s| matches!(s, Shown::Section(_) | Shown::Notice { .. })).unwrap();
+        let start = page.iter().rposition(|s| matches!(s, Shown::Top { .. } | Shown::Bar { .. } | Shown::Notice { .. })).unwrap();
         page[start + 1..].to_vec()
     }
 
     #[test]
     fn the_page_from_top_to_bottom() {
         let rows = [row("X", true, true)];
-        let view = View { filter: Filter::On, choosing: true, search: String::new() };
-        let [filters, all] = ["Filters", "Plugins"].map(Shown::Section);
+        let view = View { filter: Filter::On, open: Some(List::Tags), tag: Some("Chat"), search: String::new() };
+        let top = |buttons| Shown::Top { title: "Plugins", text: "1 of 1 are on.", buttons };
+        let lists = Some(Lists { filter: Filter::On, tags: &[Tag { name: "Chat", id: "ruscord-tag-Chat" }], tag: Some("Chat"), open: Some(List::Tags) });
         let list = page(&rows, ALL, State::default(), &view);
-        assert_eq!(list, [Shown::Heading("Plugins"), MANAGE, filters, Shown::Search, Shown::Filters { now: Filter::On, open: true }, all, card("X", true, true, "Does x.")]);
+        assert_eq!(list, [top(&BUTTONS), Shown::Bar { search: true, lists }, card("X", true, true, "Does x.")]);
         let list = page(&rows, Clicks { search: false, ..ALL }, State::default(), &view);
-        assert_eq!(list[2..5], [filters, Shown::Filters { now: Filter::On, open: true }, all]);
+        assert_eq!(list[1], Shown::Bar { search: false, lists });
+        let list = page(&rows, Clicks { links: false, ..ALL }, State::default(), &View::default());
+        assert_eq!(list[..2], [top(&[]), Shown::Bar { search: true, lists: None }]);
         let list = page(&rows, NONE, State::default(), &View::default());
-        assert_eq!(list, [Shown::Heading("Plugins"), MANAGE, Shown::Row("X", "On")]);
+        assert_eq!(list, [top(&[]), Shown::Row("X", "On")]);
+    }
+
+    #[test]
+    fn the_top_counts_what_is_on() {
+        let rows = [row("A", true, true), row("B", false, true), row("C", true, false)];
+        let text = |clicks, found| match page(&rows, clicks, State { found, ..State::default() }, &View { filter: Filter::Off, ..View::default() })[0] {
+            Shown::Top { text, .. } => text,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(text(ALL, None), "1 of 3 are on.", "whatever is listed; what cannot run is not on");
+        let windows = Clicks { windows: true, ..ALL };
+        assert_eq!(text(windows, None), "1 of 3 are on. The gear opens the settings of a plugin.");
+        assert_eq!(text(ALL, Some("Nothing new was found.")), "1 of 3 are on. Nothing new was found.");
+    }
+
+    #[test]
+    fn a_tag_lists_only_its_plugins() {
+        let rows = [PluginRow { tags: &["Voice", "Chat"], ..row("A", true, true) }, PluginRow { tags: &["Voice"], ..row("B", false, true) }, PluginRow { tags: &[], ..row("C", true, true) }];
+        let names = |tag, filter| -> Vec<_> {
+            let page = page(&rows, ALL, State::default(), &View { tag, filter, ..View::default() });
+            page.iter().filter_map(|s| if let Shown::Card(s, _) = s { Some(s.name) } else { None }).collect()
+        };
+        assert_eq!(names(None, Filter::All), ["A", "B", "C"]);
+        assert_eq!(names(Some("Chat"), Filter::All), ["A"]);
+        assert_eq!(names(Some("Voice"), Filter::All), ["A", "B"]);
+        assert_eq!(names(Some("Voice"), Filter::Off), ["B"], "both together");
+        assert!(names(Some("Gone"), Filter::All).is_empty());
+        assert_eq!(tags(&rows).iter().map(|t| t.name).collect::<Vec<_>>(), ["Chat", "Voice"], "each once, sorted");
+        assert!(std::ptr::eq(tags(&rows), tags(&rows)), "kept once, however often it is drawn");
     }
 
     #[test]
     fn the_top_says_if_a_restart_is_needed() {
         let top = |after_crash, changed: &[&'static str]| page(&[row("X", true, true)], ALL, State { after_crash, changed, ..State::default() }, &View::default())[1];
-        assert_eq!([top(false, &[]), top(true, &[]), top(true, &["X"])], [MANAGE, crashed(false), crashed(false)]);
+        assert!(matches!(top(false, &[]), Shown::Bar { .. }), "nothing to say");
+        assert_eq!([top(true, &[]), top(true, &["X"])], [crashed(false), crashed(false)]);
         let text = |changed: &[&'static str]| match top(false, changed) {
             Shown::Notice { warns: true, title: "Some plugins need a restart", text, restart: false } => text,
             other => panic!("{other:?}"),
@@ -252,11 +328,11 @@ mod tests {
 
     #[test]
     fn the_top_can_restart_discord() {
-        let top = |after_crash, changed: &[&'static str], restart, clicks| page(&[row("X", true, true)], clicks, State { after_crash, changed, restart }, &View::default())[1];
+        let top = |after_crash, changed: &[&'static str], restart, clicks| page(&[row("X", true, true)], clicks, State { after_crash, changed, restart, found: None }, &View::default())[1];
         use CanRestart::{Now, Yes};
         assert!(matches!(top(false, &["X"], Yes, ALL), Shown::Notice { text: "Restart Discord to apply your changes: X.", restart: true, .. }));
         assert_eq!(top(true, &["X"], Yes, ALL), crashed(true));
-        assert_eq!(top(false, &[], Yes, ALL), MANAGE, "no reason to");
+        assert!(matches!(top(false, &[], Yes, ALL), Shown::Bar { .. }), "no reason to");
         assert!(matches!(top(false, &["X"], Yes, Clicks { links: false, ..ALL }), Shown::Notice { text: "Please restart Discord to apply your changes: X.", restart: false, .. }));
         assert_eq!([top(false, &["X"], Now, ALL), top(true, &[], Now, ALL)], [LEAVES; 2]);
     }
@@ -279,12 +355,12 @@ mod tests {
     }
 
     #[test]
-    fn every_card_has_information_and_only_some_have_settings() {
+    fn a_card_has_one_icon() {
         let clicks = Clicks { windows: true, ..ALL };
         for (settings, available) in [(true, true), (false, true), (true, false)] {
             let row = PluginRow { settings, ..row("X", true, available) };
             let Shown::Card(s, None) = plugins(&[row], clicks)[0] else { panic!() };
-            assert_eq!(s.info, Some(Door { action: Action::Info(3), id: "ruscord-info-x" }));
+            assert_eq!(s.info, (!settings).then_some(Door { action: Action::Info(3), id: "ruscord-info-x" }));
             assert_eq!(s.settings, settings.then_some(Door { action: Action::Window(3), id: "ruscord-window-x" }));
             let Shown::Card(s, None) = plugins(&[row], ALL)[0] else { panic!() };
             assert_eq!((s.info, s.settings), (None, None));
@@ -326,7 +402,10 @@ mod tests {
         assert_eq!(tops(&[paused("X")], ALL, state), [restart(&["Z"], false), one]);
         assert_eq!(tops(&[paused("X")], ALL, State { after_crash: true, ..State::default() }), [crashed(false), one]);
         assert_eq!(tops(&[paused("X")], NONE, State::default()), [says("X is paused: its internet warning changed.")], "there is no switch");
-        assert_eq!(tops(&[PluginRow { available: false, ..paused("X") }], ALL, State::default()), [MANAGE], "it cannot be turned on");
+        assert_eq!(tops(&[PluginRow { available: false, ..paused("X") }], ALL, State::default()), [], "it cannot be turned on");
+        let mine = PluginRow { custom: true, ..paused("X") };
+        assert_eq!(tops(&[mine], ALL, State::default()), [says("X is paused: what you agreed to has changed. Turn it on again to use it.")]);
+        assert!(matches!(plugins(&[mine], ALL)[0], Shown::Card(_, Some(Note { text: PAUSED_CUSTOM, .. }))));
     }
 
     #[test]
@@ -341,7 +420,7 @@ mod tests {
     }
 
     fn found(rows: &[PluginRow], filter: Filter, search: &str) -> Vec<&'static str> {
-        let view = View { filter, choosing: false, search: search.into() };
+        let view = View { filter, search: search.into(), ..View::default() };
         let page = page(rows, ALL, State::default(), &view);
         page.iter().filter_map(|s| if let Shown::Card(s, _) = s { Some(s.name) } else { None }).collect()
     }
@@ -376,9 +455,9 @@ mod tests {
 
     #[test]
     fn nothing_found_is_said() {
-        let view = View { filter: Filter::All, choosing: false, search: "zzz".into() };
+        let view = View { search: "zzz".into(), ..View::default() };
         let none = Shown::Text("No plugins meet the search criteria.");
         let list = page(&[row("X", true, true)], ALL, State::default(), &view);
-        assert_eq!(list[3..], [Shown::Search, Shown::Filters { now: Filter::All, open: false }, Shown::Section("Plugins"), none], "the field stays, to change it");
+        assert!(matches!(list[1..], [Shown::Bar { search: true, lists: Some(_) }, last] if last == none), "the field stays, to change it");
     }
 }

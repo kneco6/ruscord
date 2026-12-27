@@ -1,6 +1,7 @@
-//! ViewIcons: menu entries that open a person's picture, or a server's icon or
-//! banner, in Discord's large view. Clicks on the picture in a profile are left
-//! to Discord: the first opens the full profile, and there the next the picture.
+//! ViewIcons: menu entries that open the picture or the banner of a person or
+//! server in Discord's large view, and a click on the banner in a profile that
+//! does the same. Clicks on the picture in a profile are left to Discord: the
+//! first opens the full profile, and there the next the picture.
 //!
 //! For such pictures the viewer keeps a mark that they have no menu: a right
 //! click gives nothing. The mark is taken away while the menu asks for the
@@ -16,11 +17,13 @@ use crate::host::Host;
 use crate::log;
 use crate::shared::menus::{self, Action, Click, Item, Menu, Place, Target};
 
+mod banner;
+
 pub const VIEW_ICONS: Plugin = Plugin {
     id: "view-icons",
     name: "ViewIcons",
     origin: Origin::vencord("https://github.com/Vendicated/Vencord/tree/main/src/plugins/viewIcons", &["V (Vendicated)", "TheKodeToad", "Nuckyz", "verticalsync"]),
-    description: "Opens profile pictures, server icons and server banners in full size, from the menu of a person or server. Banners of people are not covered.",
+    description: "Opens profile pictures, server icons and banners in full size, from the menu of a person or server. A click on the banner in a profile opens it too.",
     needs: &[
         "media.viewer_table",
         "media.open_avatar",
@@ -134,6 +137,12 @@ fn start(host: &Host) -> Result<(), String> {
     let _ = NO_MENU.set(host.constant("viewer.no_menu")? as usize);
     // SAFETY: the type is that of the role. The hook stays in.
     unsafe { host.hook("media.viewer_address", address as Address as usize, &ADDRESS)? };
+    // Without it the rest still works.
+    if let Err(e) = banner::start(host) {
+        log::append(&format!("view-icons: no click on banners in profiles: {e}"));
+    } else if let Err(e) = banner::start_menu(host) {
+        log::append(&format!("view-icons: no banners in the menus of people: {e}"));
+    }
     menus::add(host, Menu::User, of_person)?;
     menus::add(host, Menu::Server, of_server)
 }
@@ -173,8 +182,10 @@ fn entry(label: &str, action: Action) -> Item {
 
 /// Discord's ids are never 0, so that says "no server".
 fn of_person(t: &Target) -> Vec<Item> {
-    let view = |user| entry("View Avatar", Action::run(open_person, [user, t.server_id.unwrap_or(0)]));
-    t.user_id.map(view).into_iter().collect()
+    let Some(user) = t.user_id else { return vec![] };
+    let of = [user, t.server_id.unwrap_or(0)];
+    let banner = banner::action(of).map(|a| entry("View Banner", a));
+    [entry("View Avatar", Action::run(open_person, of))].into_iter().chain(banner).collect()
 }
 
 fn of_server(t: &Target) -> Vec<Item> {
@@ -293,7 +304,7 @@ mod tests {
     use std::mem::offset_of;
 
     thread_local! {
-        static OPENED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        pub(super) static OPENED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         /// What `alloc` gave out and nothing freed yet.
         static LIVE: Cell<isize> = const { Cell::new(0) };
         static VIEWER: Cell<Table> = const { Cell::new([1; 10]) };
@@ -361,7 +372,7 @@ mod tests {
         session.wrapping_byte_add(0x20)
     }
 
-    fn ready() {
+    pub(super) fn ready() {
         DISCORD.get_or_init(|| Discord { viewer_table, open_avatar, open_list, server_info, drop_info, alloc, session, client });
         VIEWER.set({
             let mut table = [1; 10];
@@ -375,7 +386,7 @@ mod tests {
         assert!(items.iter().all(|i| i.place == Place::AboveCopyId));
         let labels = items.iter().map(|i| i.label.clone()).collect();
         for item in items {
-            let Action::Run(run, data) = item.action else { panic!("{}", item.label) };
+            let Action::Run(run, data) = item.action else { continue };
             run(&Click { data, window: 8 as *mut c_void, app: 9 as *mut c_void });
         }
         (labels, OPENED.take())

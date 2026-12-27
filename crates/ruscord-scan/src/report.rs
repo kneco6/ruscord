@@ -59,7 +59,7 @@ pub struct ScanReport {
 
 /// Bump when a scan of the same exe can give a different report (scanner
 /// logic or report format), so the launcher's cached reports are redone.
-pub const REPORT_REVISION: u32 = 62;
+pub const REPORT_REVISION: u32 = 67;
 
 pub fn status_of(refs: &[CodeRef]) -> Status {
     // A ref outside every known function is its own place, keyed by its rva.

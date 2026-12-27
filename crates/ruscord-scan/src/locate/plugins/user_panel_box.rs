@@ -72,7 +72,7 @@ fn message_box(cx: &Ctx, draw: &Code) -> Pick<Code> {
 /// The parameters on the stack that a function with a large frame uses, by
 /// their offset from `rsp` at entry: `push` some, `mov eax,size`, a call,
 /// `sub rsp,rax`, `lea rbp,[rsp+n]`. `signature` cannot follow such a frame.
-fn stack_params(code: &Code) -> Option<BTreeSet<i64>> {
+pub(super) fn stack_params(code: &Code) -> Option<BTreeSet<i64>> {
     let pushes = code.ins.iter().take_while(|i| i.mnemonic() == Mnemonic::Push).count();
     let [size, probe, sub, frame] = code.ins.get(pushes..pushes + 4)? else { return None };
     let fits = (size.mnemonic(), size.op0_register()) == (Mnemonic::Mov, Register::EAX)

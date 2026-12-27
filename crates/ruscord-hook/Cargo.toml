@@ -1,6 +1,6 @@
 [package]
 name = "ruscord-hook"
-version = "0.1.0"
+version = "1.1.0"
 edition.workspace = true
 license.workspace = true
 description = "Verified inline detours for Ruscord (Windows x64)"

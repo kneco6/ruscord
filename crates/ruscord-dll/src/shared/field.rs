@@ -461,7 +461,7 @@ pub(crate) mod tests {
             assert_eq!(carried(said, size, |m, v| unsafe { read(m, v) }), None);
         }
         // A message of our own clicks.
-        let click = Message::of(crate::settings::message::Action::Choose);
+        let click = Message::of(crate::settings::message::Action::Restart);
         assert_eq!(unsafe { read(click, &crate::settings::message::VTABLE) }, None);
     }
 

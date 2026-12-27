@@ -139,7 +139,7 @@ fn crc(data: &[u8]) -> u32 {
     !data.iter().fold(!0u32, |c, &b| (0..8).fold(c ^ b as u32, bit))
 }
 
-fn base64(data: &[u8]) -> String {
+pub fn base64(data: &[u8]) -> String {
     const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for three in data.chunks(3) {

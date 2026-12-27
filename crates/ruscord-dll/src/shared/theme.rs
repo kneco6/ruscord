@@ -31,6 +31,11 @@ impl Theme {
     ///
     /// It must be a theme of Discord's, and the offset one of the scanner's.
     pub unsafe fn color(&self, offset: usize) -> Option<u32> {
+        self.colors().map(|colors| colors.add(offset).cast::<u32>().read())
+    }
+
+    /// Where the colours start. `None` as for `color`.
+    pub fn colors(&self) -> Option<*const u8> {
         // The scanner checks that Discord's own code has these.
         let start = match self.form {
             0 => 0,
@@ -38,7 +43,7 @@ impl Theme {
             2 => 0x10,
             _ => return None,
         };
-        (self.at != 0 && self.at % 4 == 0).then(|| ((self.at + start + offset) as *const u32).read())
+        (self.at != 0 && self.at % 4 == 0).then_some((self.at + start) as *const u8)
     }
 }
 

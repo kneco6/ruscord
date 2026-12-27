@@ -8,7 +8,7 @@ There are two kinds of releases, with separate version numbers:
 
 | Kind | Tag on GitHub | What people see |
 |---|---|---|
-| Ruscord itself | `v1.2.3` | A pop-up. It installs only after a click on Update |
+| Ruscord itself | `v1.2.3` | A pop-up, or the About page in the settings. It installs only after a click on Update |
 | The plugin pack | `plugins-v1.2.3` | Nothing yet. See below |
 
 **The plugin pack is not in use yet.** All plugins are inside `ruscord.dll`, so new and changed ones come with a new version of Ruscord. The release tool can sign a pack already, but no version of Ruscord looks for one. Don't release one before that is built.

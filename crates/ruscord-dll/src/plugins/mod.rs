@@ -1,4 +1,5 @@
-//! The plugins built into Ruscord, and which of them the person turned on.
+//! The plugins, built into Ruscord or in the person's folder (`custom`), and
+//! which of them the person turned on.
 
 mod better_formatting;
 mod better_friend_list;
@@ -6,12 +7,16 @@ mod bigger_stream_preview;
 mod call_timer;
 pub mod choices;
 mod collapsible_ui;
+pub mod custom;
 mod experiments;
 mod format_bar;
+mod game_activity_toggle;
+mod image_details;
 mod image_zoom;
 mod jump_to_top;
 mod message_click_actions;
 pub mod message_logger;
+mod music_controls;
 mod no_track;
 pub mod options;
 pub mod origin;
@@ -26,6 +31,7 @@ mod reverse_image_search;
 mod server_info;
 mod split_large_messages;
 mod split_text;
+pub mod tags;
 mod uncompressed_images;
 mod view_icons;
 mod volume_booster;
@@ -62,7 +68,7 @@ pub struct Plugin {
     pub status: Option<fn() -> String>,
 }
 
-/// Every plugin, sorted by name.
+/// Every built-in plugin, sorted by name.
 pub static PLUGINS: &[Plugin] = &[
     better_formatting::BETTER_FORMATTING,
     better_friend_list::BETTER_FRIEND_LIST,
@@ -70,10 +76,13 @@ pub static PLUGINS: &[Plugin] = &[
     call_timer::CALL_TIMER,
     collapsible_ui::COLLAPSIBLE_UI,
     experiments::EXPERIMENTS,
+    game_activity_toggle::GAME_ACTIVITY_TOGGLE,
+    image_details::IMAGE_DETAILS,
     image_zoom::IMAGE_ZOOM,
     jump_to_top::JUMP_TO_TOP,
     message_click_actions::MESSAGE_CLICK_ACTIONS,
     message_logger::MESSAGE_LOGGER,
+    music_controls::MUSIC_CONTROLS,
     no_track::NO_TRACK,
     permissions_viewer::PERMISSIONS_VIEWER,
     pin_dms::PIN_DMS,
@@ -143,6 +152,9 @@ fn log_status() {
     for (p, status) in running.filter_map(|p| Some((p, p.status?))) {
         crate::log::append(&format!("plugin {}: {}", p.id, status()));
     }
+    for (id, status) in custom::status() {
+        crate::log::append(&format!("plugin {id}: {status}"));
+    }
 }
 
 /// True if the last run crashed while plugins ran. They stay off for this one
@@ -161,22 +173,25 @@ pub fn after_crash(plugins: &Marker, category: &Marker) -> bool {
     crashed
 }
 
-/// Starts what the person turned on, except after a crash. Must run before
-/// any of Discord's own code.
+/// Starts what the person turned on, except after a crash; the custom ones come
+/// last. Must run before any of Discord's own code.
 pub fn start_all(choices: &Choices, host: &Host, marker: Marker, after_crash: bool) -> Vec<Started> {
-    let started = start(PLUGINS, choices, host, marker, after_crash, &WATCHED, WATCH);
+    let custom = custom::find_on(choices);
+    let started = start(PLUGINS, &custom, choices, host, marker, after_crash, &WATCHED, WATCH);
     let ids = |ok: bool| started.iter().filter(|(_, r)| r.is_ok() == ok).map(|&(id, _)| id).collect();
     let _ = (STARTED.set(ids(true)), FAILED.set(ids(false)));
+    let runs = |p: &&Plugin| STARTED.get().is_some_and(|s| s.contains(&p.id));
+    custom::running(&custom.into_iter().filter(runs).collect::<Vec<_>>());
     started
 }
 
 /// The plugins that are on, but wait for the person.
 pub fn all_paused(choices: &Choices) -> Vec<&'static str> {
-    paused(PLUGINS, choices)
+    paused(PLUGINS.iter().chain(custom::find_on(choices)), choices)
 }
 
-fn paused(plugins: &[Plugin], choices: &Choices) -> Vec<&'static str> {
-    plugins.iter().filter(|p| choices.paused(p)).map(|p| p.id).collect()
+fn paused<'a>(plugins: impl IntoIterator<Item = &'a Plugin>, choices: &Choices) -> Vec<&'static str> {
+    plugins.into_iter().filter(|p| choices.paused(p)).map(|p| p.id).collect()
 }
 
 static STARTED: OnceLock<Vec<&'static str>> = OnceLock::new();
@@ -187,17 +202,19 @@ pub fn failed(id: &str) -> bool {
     FAILED.get().is_some_and(|f| f.contains(&id))
 }
 
-fn start(plugins: &[Plugin], choices: &Choices, host: &Host, marker: Marker, after_crash: bool, watch: &'static Watch, time: Duration) -> Vec<Started> {
+#[allow(clippy::too_many_arguments)]
+fn start(plugins: &[Plugin], custom: &[&Plugin], choices: &Choices, host: &Host, marker: Marker, after_crash: bool, watch: &'static Watch, time: Duration) -> Vec<Started> {
     // Also for those that are off: their windows show them.
     choices.load_options(plugins);
-    let on: Vec<_> = plugins.iter().filter(|p| !after_crash && choices.runs(p)).collect();
+    let on: Vec<_> = plugins.iter().chain(custom.iter().copied()).filter(|p| !after_crash && choices.runs(p)).collect();
     // All are looked up before the first one changes Discord's code.
     let ready: Vec<Result<(), String>> = on.iter().map(|p| p.needs.iter().try_for_each(|role| host.get(role).map(|_| ()))).collect();
     let marked = match ready.iter().any(Result::is_ok) {
         true => watch.begin(marker, time).map_err(|e| format!("no crash marker: {e}")),
         false => Ok(()),
     };
-    let start = |p: &Plugin| catch_unwind(AssertUnwindSafe(|| (p.start)(host))).unwrap_or(Err("it panicked".into()));
+    let begin = |p: &Plugin| if custom::is_custom(p) { custom::start(p, host) } else { (p.start)(host) };
+    let start = |p: &Plugin| catch_unwind(AssertUnwindSafe(|| begin(p))).unwrap_or(Err("it panicked".into()));
     on.iter().zip(ready).map(|(p, ready)| (p.id, ready.and_then(|_| marked.clone()).and_then(|_| start(p)))).collect()
 }
 
@@ -252,7 +269,7 @@ mod tests {
         std::fs::write(home.join("ruscord.json"), r#"{ "plugins": { "reads": true }, "options": { "reads": { "loud": true } } }"#).unwrap();
         let (report, base) = image(&[]);
         let watch: &'static Watch = Box::leak(Box::new(Watch(Mutex::new(None))));
-        let started = start(&READS, &Choices::load(&home), &Host { report: &report, base }, marker(&home), false, watch, LONG);
+        let started = start(&READS, &[], &Choices::load(&home), &Host { report: &report, base }, marker(&home), false, watch, LONG);
         assert_eq!(started, [("reads", Ok(()))]);
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -265,7 +282,7 @@ mod tests {
         let (report, base) = image(&[]);
         let started = |choices: &Choices| {
             let watch: &'static Watch = Box::leak(Box::new(Watch(Mutex::new(None))));
-            start(&ASKS, choices, &Host { report: &report, base }, marker(&home), false, watch, LONG)
+            start(&ASKS, &[], choices, &Host { report: &report, base }, marker(&home), false, watch, LONG)
         };
         let mut choices = Choices::load(&home);
         assert_eq!(paused(&ASKS, &choices), [""; 0], "it is off");
@@ -293,7 +310,7 @@ mod tests {
         let (report, base) = image(&[("there", &[])]);
         let watch: &'static Watch = Box::leak(Box::new(Watch(Mutex::new(None))));
         let after = after_crash(&marker(home), &Marker::category(home, "1"));
-        let started = start(&TEST_PLUGINS, &choices, &Host { report: &report, base }, marker(home), after, watch, time);
+        let started = start(&TEST_PLUGINS, &[], &choices, &Host { report: &report, base }, marker(home), after, watch, time);
         (started, RAN.take(), watch)
     }
 

@@ -1,7 +1,7 @@
 //! Which Ruscord page is open. Kept only here: Discord's own state never
 //! learns about our pages.
 
-use super::message::Filter;
+use super::message::{Filter, List};
 
 /// Discord's id of one settings screen; a reopened screen has a new one.
 type HostId = [u32; 2];
@@ -14,14 +14,18 @@ struct Open {
     told: Vec<usize>,
     /// What is listed. Gone with the page as well.
     view: View,
+    /// What the last reload found, until something else is done.
+    found: Option<&'static str>,
 }
 
 /// Which plugins the person wants to see.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct View {
     pub filter: Filter,
-    /// The list of filters is open.
-    pub choosing: bool,
+    /// Only plugins with this tag.
+    pub tag: Option<&'static str>,
+    /// The list that is open.
+    pub open: Option<List>,
     /// As it stands in the search field.
     pub search: String,
 }
@@ -54,7 +58,7 @@ impl Pages {
     /// One of our rows was clicked. Returns the screen to redraw.
     pub fn click(&mut self, page: usize) -> Option<HostId> {
         let (host, content) = (self.host?, self.content?);
-        self.open = Some(Open { page, host, content, told: Vec::new(), view: View::default() });
+        self.open = Some(Open { page, host, content, told: Vec::new(), view: View::default(), found: None });
         Some(host)
     }
 
@@ -82,15 +86,32 @@ impl Pages {
     pub fn show(&mut self, filter: Filter) {
         if let Some(open) = &mut self.open {
             open.view.filter = filter;
-            open.view.choosing = false;
+            open.view.open = None;
         }
     }
 
-    /// Opens the list of filters, or closes it.
-    pub fn choose(&mut self) {
+    pub fn show_tag(&mut self, tag: Option<&'static str>) {
         if let Some(open) = &mut self.open {
-            open.view.choosing = !open.view.choosing;
+            open.view.tag = tag;
+            open.view.open = None;
         }
+    }
+
+    /// Opens a list, or closes it. Only one is open at a time.
+    pub fn choose(&mut self, list: List) {
+        if let Some(open) = &mut self.open {
+            open.view.open = (open.view.open != Some(list)).then_some(list);
+        }
+    }
+
+    pub fn found(&mut self, what: Option<&'static str>) {
+        if let Some(open) = &mut self.open {
+            open.found = what;
+        }
+    }
+
+    pub fn news(&self) -> Option<&'static str> {
+        self.open.as_ref()?.found
     }
 
     pub fn search(&mut self, text: String) {
@@ -162,29 +183,49 @@ mod tests {
     }
 
     #[test]
-    fn the_list_of_filters_closes_with_a_choice() {
+    fn one_list_is_open_until_a_choice() {
         let mut p = open_about();
-        let mut choosing = |act: fn(&mut Pages)| {
+        let mut open = |act: fn(&mut Pages)| {
             act(&mut p);
-            p.view().choosing
+            p.view().open
         };
-        assert!(choosing(|p| p.choose()) && !choosing(|p| p.choose()) && choosing(|p| p.choose()));
-        assert!(choosing(|p| p.search("x".into())), "only a choice does");
-        assert!(!choosing(|p| p.show(Filter::All)));
+        let (filters, tags) = (Some(List::Filters), Some(List::Tags));
+        assert_eq!([open(|p| p.choose(List::Filters)), open(|p| p.choose(List::Filters)), open(|p| p.choose(List::Filters))], [filters, None, filters]);
+        assert_eq!(open(|p| p.search("x".into())), filters, "only a choice closes it");
+        assert_eq!(open(|p| p.show(Filter::All)), None);
+        open(|p| p.choose(List::Filters));
+        assert_eq!(open(|p| p.choose(List::Tags)), tags, "the other one closes");
+        assert_eq!(open(|p| p.show_tag(Some("Chat"))), None);
+        assert_eq!(p.view().tag, Some("Chat"));
+        p.show_tag(None);
+        assert_eq!(p.view().tag, None);
+    }
+
+    #[test]
+    fn what_a_reload_found_goes_with_the_page() {
+        let mut p = Pages::default();
+        p.found(Some("x"));
+        assert_eq!(p.news(), None, "no page to tell it on");
+        let mut p = open_about();
+        p.found(Some("x"));
+        (p.sidebar(Some(HOST)), p.content(0x100));
+        assert_eq!(p.news(), Some("x"));
+        p.click(1);
+        assert_eq!(p.news(), None);
     }
 
     #[test]
     fn what_is_listed_goes_with_the_page() {
         let mut p = Pages::default();
-        (p.show(Filter::On), p.search("x".into()), p.choose());
+        (p.show(Filter::On), p.search("x".into()), p.choose(List::Filters), p.show_tag(Some("Chat")));
         assert_eq!(p.view(), View::default(), "no page to search on");
         let leave: [fn(&mut Pages); 4] =
             [|p| p.discord_page(), |p| _ = p.click(2), |p| _ = p.sidebar(Some([8, 1])), |p| _ = p.content(0x300)];
         for leave in leave {
             let mut p = open_about();
-            (p.show(Filter::Off), p.search("no".into()), p.choose());
+            (p.show(Filter::Off), p.search("no".into()), p.show_tag(Some("Chat")), p.choose(List::Tags));
             (p.sidebar(Some(HOST)), p.content(0x100));
-            assert_eq!(p.view(), View { filter: Filter::Off, choosing: true, search: "no".into() });
+            assert_eq!(p.view(), View { filter: Filter::Off, tag: Some("Chat"), open: Some(List::Tags), search: "no".into() });
             leave(&mut p);
             assert_eq!(p.view(), View::default());
         }

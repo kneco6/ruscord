@@ -110,6 +110,10 @@ pub enum Action {
     /// Only text: a click closes the menu.
     Nothing,
     Run(fn(&Click), [u64; 2]),
+    /// The same, with the workspace that the menu is in, which is only good
+    /// until the function returns. Only in `Menu::User`: Discord's own entry
+    /// "Profile" there gets it too.
+    InWorkspace(fn(&Click, Weak), [u64; 2]),
     /// Opens a second menu; left out if that would be empty.
     Submenu(Vec<Item>),
     /// A line between entries. It has no label.
@@ -259,6 +263,8 @@ const KIND_LINE: u64 = 4;
 const TONE_AT: usize = 0x1EE;
 /// The handler gets its data, the window and the app.
 const FORM_PLAIN: u64 = 1;
+/// This one gets the workspace first, and where the app is instead of the app.
+const FORM_WORKSPACE: u64 = 0;
 /// Offset of the id in the body.
 const ID: usize = 0xA8;
 /// Offset in the body of what is at the row's end, and behind it whether that
@@ -430,6 +436,12 @@ impl Discord {
                 self.click(&mut row, What::Click(*run, *data));
                 CLICK_BODY
             }
+            Action::InWorkspace(run, data) => {
+                self.click(&mut row, What::InWorkspace(*run, *data));
+                row.put(FORM, FORM_WORKSPACE);
+                row.put(HANDLER + 8, &CLICK_IN_WORKSPACE as *const Vtable as u64);
+                CLICK_BODY
+            }
             Action::Nothing => {
                 self.click(&mut row, What::Click(|_| {}, [0; 2]));
                 CLICK_BODY
@@ -580,6 +592,7 @@ fn kept(text: &str) -> &'static str {
 #[derive(Clone)]
 enum What {
     Click(fn(&Click), [u64; 2]),
+    InWorkspace(fn(&Click, Weak), [u64; 2]),
     /// The start of the rows' ids, and what they are.
     Submenu(String, Vec<Item>),
 }
@@ -632,6 +645,7 @@ struct Vtable {
 unsafe impl Sync for Vtable {}
 
 static CLICK: Vtable = Vtable { drop: 0, size: 8, align: 8, unused: [0; 2], call: clicked as *const () };
+static CLICK_IN_WORKSPACE: Vtable = Vtable { drop: 0, size: 8, align: 8, unused: [0; 2], call: clicked_in_workspace as *const () };
 static SUBMENU: Vtable = Vtable { drop: 0, size: 8, align: 8, unused: [0; 2], call: opened as *const () };
 
 /// Runs our own code; a bug in it must not reach Discord.
@@ -646,6 +660,16 @@ unsafe extern "C-unwind" fn clicked(what: *const RefCell<What>, window: *mut c_v
         if let What::Click(run, data) = what {
             log::append("menus: a choice was clicked");
             run(&Click { data, window, app });
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn clicked_in_workspace(what: *const RefCell<What>, workspace: *const Weak, window: *mut c_void, app: *const *mut c_void) {
+    safely("a click", || {
+        let what = (*what).borrow().clone();
+        if let What::InWorkspace(run, data) = what {
+            log::append("menus: a choice was clicked");
+            run(&Click { data, window, app: *app }, *workspace);
         }
     });
 }
@@ -1483,6 +1507,20 @@ mod tests {
         assert!(made(entry().picture(address, 5)).is_none());
         SPOILS_PICTURE.set(false);
         assert!(REFUSED.swap(false, Ordering::Relaxed));
+        HANDLERS.take();
+    }
+
+    #[test]
+    fn a_click_can_get_the_workspace_it_is_in() {
+        thread_local!(static GOT: Cell<Option<(Click, Weak)>> = const { Cell::new(None) });
+        let _one = start(&[]);
+        let item = Item::new("Banner", None, Action::InWorkspace(|click, workspace| GOT.set(Some((*click, workspace))), [1, 2]));
+        let row = unsafe { DISCORD.get().unwrap().row(&item, "ruscord-1") }.unwrap();
+        assert_eq!((row.word(0), row.word(FORM)), (KIND_CLICK, 0), "as Discord's own entry for a profile");
+        type Call = unsafe extern "C-unwind" fn(u64, *const Weak, usize, *const usize);
+        let call: Call = unsafe { std::mem::transmute(*((row.word(HANDLER + 8) + 0x28) as *const usize)) };
+        unsafe { call(row.word(HANDLER) + 0x10, &WHERE, 8, &9) };
+        assert_eq!(GOT.take(), Some((Click { data: [1, 2], window: 8 as _, app: 9 as _ }, WHERE)));
         HANDLERS.take();
     }
 

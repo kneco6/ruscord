@@ -5,6 +5,8 @@
 //! panic through the hooks (hence `C-unwind`); our own code is caught and
 //! falls back to the original.
 
+use std::cell::Cell;
+use std::collections::HashSet;
 use std::ffi::{c_void, OsString};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -16,7 +18,7 @@ use ruscord_hook::Hook;
 
 use serde_json::Value;
 
-use super::draw::{draw, keep, BoxColors, Boxes, Colors, Cut, El, Floats, Icons, Kit, Shown, SmolStr, SEARCH};
+use super::draw::{draw, keep, Accents, BoxColors, Boxes, Colors, Cut, El, Floats, Icons, Kit, Shown, SmolStr, SEARCH};
 use super::entry::{add_before_log_out, deselect, entries_of, host_id, ClickVtable, Entry, RVec, NO_ICON};
 use super::header::Crumbs;
 use super::list::{self, CanRestart, Clicks, PluginRow, State};
@@ -24,15 +26,16 @@ use super::message::{Action, Carried};
 use super::model::{about, themes, AboutInfo, CATEGORY, PAGES};
 use super::pages::Pages;
 use super::plan::CategoryPlan;
-use super::restart::Restart;
+use super::restart::{own_folder, Restart};
+use super::update::{GitHub, Updates};
 use super::window::{Controls, InfoWindow, PluginWindow};
 use crate::guard::Marker;
 use crate::host::Host;
 use crate::log;
 use crate::plugins::choices::Choices;
 use crate::plugins::options::Opt;
-use crate::plugins::{self, Plugin, PLUGINS};
-use crate::shared::{field, modal};
+use crate::plugins::{self, custom, tags, Plugin, PLUGINS};
+use crate::shared::{field, later, modal};
 
 type Categories = unsafe extern "C-unwind" fn(*mut u8, *mut c_void, *mut RVec, *mut RVec, *mut c_void, *mut c_void) -> *mut u8;
 type PageView = unsafe extern "C-unwind" fn(*const Content, *const SmolStr, *const u8) -> El;
@@ -74,8 +77,23 @@ struct Ui {
     notify: Notify,
     page_click: usize,
     themes: Vec<Shown>,
-    plugins: Vec<Listed>,
+    /// Only grows, so that a plugin keeps its number. Locked only to copy it or
+    /// to add to it, and after `choices` if both are.
+    plugins: Mutex<Vec<&'static Listed>>,
+    /// The roles that this Discord has, as they were before the first hook.
+    roles: HashSet<String>,
+    /// Finds the person's own plugins. Reads files.
+    find: FindPlugins,
+    /// Makes the folder for them if there is none.
+    make_folder: fn(&Path) -> std::io::Result<PathBuf>,
+    /// The folder is being read.
+    reloading: AtomicBool,
+    /// It was read once. At the start only the plugins that are on are, to not
+    /// hold Discord up.
+    looked: AtomicBool,
+    home: PathBuf,
     about: Vec<Shown>,
+    updates: Updates,
     /// One for each row of ours.
     icons: [Option<u16>; 3],
     /// The plugins were not started this time.
@@ -93,9 +111,16 @@ struct Ui {
     guard: Guard,
 }
 
+type FindPlugins = fn(&Path) -> Vec<&'static Plugin>;
+
 /// A plugin, and what about it stays the same while Discord runs.
 struct Listed {
     plugin: &'static Plugin,
+    tags: &'static [&'static str],
+    /// It is the person's own.
+    custom: bool,
+    /// Its folder is gone, or its file is another one now.
+    gone: AtomicBool,
     switch_id: &'static str,
     info_id: &'static str,
     window_id: &'static str,
@@ -105,6 +130,8 @@ struct Listed {
     available: bool,
     /// It was turned on when Discord started.
     was_on: bool,
+    /// It was found only after that.
+    later: bool,
     /// What its options were then.
     were: Vec<Value>,
 }
@@ -118,12 +145,15 @@ impl Listed {
     }
 }
 
-/// Leaks the ids. `has` tells if this Discord has the function of a role.
-fn listed(plugins: &'static [Plugin], choices: &Choices, has: impl Fn(&str) -> bool) -> Vec<Listed> {
-    choices.load_options(plugins);
+/// Leaks all of it. `has` tells if this Discord has the function of a role.
+fn listed(plugin: &'static Plugin, custom: bool, choices: &Choices, has: impl Fn(&str) -> bool) -> Listed {
+    choices.load_options(std::slice::from_ref(plugin));
     let id = |what: String| -> &'static str { Box::leak(what.into_boxed_str()) };
-    let list = plugins.iter().map(|plugin| Listed {
+    Listed {
         plugin,
+        tags: if custom { custom::tags(plugin) } else { tags::of(plugin.id) },
+        custom,
+        gone: AtomicBool::new(false),
         switch_id: id(format!("ruscord-switch-{}", plugin.id)),
         info_id: id(format!("ruscord-info-{}", plugin.id)),
         window_id: id(format!("ruscord-window-{}", plugin.id)),
@@ -131,9 +161,34 @@ fn listed(plugins: &'static [Plugin], choices: &Choices, has: impl Fn(&str) -> b
         option_ids: plugin.options.iter().map(|opt| id(format!("ruscord-option-{}-{}", plugin.id, opt.key))).collect::<Vec<_>>().leak(),
         available: plugin.needs.iter().all(|role| has(role)),
         was_on: choices.runs(plugin),
+        later: false,
         were: plugin.options.iter().map(|opt| opt.json()).collect(),
-    });
-    list.collect()
+    }
+}
+
+/// All that are there at the start.
+fn all_listed(plugins: &'static [Plugin], own: Vec<&'static Plugin>, choices: &Choices, has: impl Fn(&str) -> bool) -> Vec<&'static Listed> {
+    let all = plugins.iter().map(|p| (p, false)).chain(own.into_iter().map(|p| (p, true)));
+    all.map(|(p, custom)| &*Box::leak(Box::new(listed(p, custom, choices, &has)))).collect()
+}
+
+/// What a reload changed, for the page.
+fn told_found(new: usize, changed: usize, gone: usize) -> &'static str {
+    let some = |n: usize, one: &str, more: &str| match n {
+        0 => None,
+        1 => Some(format!("1 {one}.")),
+        n => Some(format!("{n} {more}.")),
+    };
+    let parts = [
+        some(new, "new plugin was found", "new plugins were found"),
+        some(changed, "plugin has changed", "plugins have changed"),
+        some(gone, "plugin is gone", "plugins are gone"),
+    ];
+    let parts: Vec<_> = parts.into_iter().flatten().collect();
+    if parts.is_empty() {
+        return "Nothing new was found.";
+    }
+    list::kept(parts.join(" "))
 }
 
 impl Ui {
@@ -143,43 +198,122 @@ impl Ui {
             0 => self.themes.clone(),
             1 => {
                 let clicks = self.clicks();
-                let (told, view) = with_pages(|p| (p.told(), p.view()));
+                let (told, view, found) = with_pages(|p| (p.told(), p.view(), p.news()));
                 let choices = lock(&self.choices);
-                let rows = (0..self.plugins.len()).map(|index| self.row(index, &choices, told.contains(&index)));
-                let changed: Vec<_> = self.plugins.iter().filter(|l| l.changed(&choices)).map(|l| l.plugin.name).collect();
-                let state = State { after_crash: self.after_crash, changed: &changed, restart: self.can_restart() };
-                list::page(&rows.collect::<Vec<_>>(), clicks, state, &view)
+                let mut listed: Vec<_> = self.listed().into_iter().enumerate().filter(|(_, l)| !l.gone.load(Ordering::Acquire)).collect();
+                listed.sort_by_cached_key(|(_, l)| l.plugin.name.to_lowercase());
+                let rows: Vec<_> = listed.iter().map(|&(index, l)| row(index, l, &choices, told.contains(&index))).collect();
+                let mut changed: Vec<_> = listed.iter().filter(|(_, l)| l.changed(&choices)).map(|(_, l)| l.plugin.name).collect();
+                changed.extend(self.gone_but_running());
+                let state = State { after_crash: self.after_crash, changed: &changed, restart: self.can_restart(), found };
+                list::page(&rows, clicks, state, &view)
             }
-            _ => self.about.clone(),
+            _ => {
+                let mut page = self.about.clone();
+                // Right below the heading.
+                page.insert(1, self.updates.says(self.can_restart(), self.clicks().links));
+                page
+            }
         }
     }
 
     fn can_restart(&self) -> CanRestart {
         match &self.restart {
             _ if self.guard.leaving.load(Ordering::Acquire) => CanRestart::Now,
+            _ if self.updates.is_loading() => CanRestart::No,
             Some(r) if r.is_ready() => CanRestart::Yes,
             _ => CanRestart::No,
         }
     }
 
-    /// `told`: with its notice.
-    fn row(&self, index: usize, choices: &Choices, told: bool) -> PluginRow {
-        let l = &self.plugins[index];
-        PluginRow {
-            index,
-            name: l.plugin.name,
-            description: l.plugin.description,
-            switch_id: l.switch_id,
-            info_id: l.info_id,
-            window_id: l.window_id,
-            off_id: l.off_id,
-            settings: !l.plugin.options.is_empty(),
-            on: choices.runs(l.plugin),
-            paused: choices.paused(l.plugin),
-            available: l.available,
-            failed: plugins::failed(l.plugin.id),
-            notice: l.plugin.notice.filter(|_| told),
+    /// The person's own that started with Discord, and are not there any more.
+    fn gone_but_running(&self) -> Vec<&'static str> {
+        let all = self.listed();
+        let mut left: Vec<&Plugin> = Vec::new();
+        for l in all.iter().filter(|l| l.was_on && l.gone.load(Ordering::Acquire)) {
+            let id = l.plugin.id;
+            let there = all.iter().any(|o| o.plugin.id == id && !o.gone.load(Ordering::Acquire));
+            if !there && !left.iter().any(|p| p.id == id) {
+                left.push(l.plugin);
+            }
         }
+        left.into_iter().map(|p| p.name).collect()
+    }
+
+    fn listed(&self) -> Vec<&'static Listed> {
+        lock(&self.plugins).clone()
+    }
+
+    fn plugin(&self, index: usize) -> Option<&'static Listed> {
+        lock(&self.plugins).get(index).copied().filter(|l| !l.gone.load(Ordering::Acquire))
+    }
+
+    /// There is work on a thread of its own, whose end the page shows.
+    fn is_busy(&self) -> bool {
+        self.updates.is_busy() || self.reloading.load(Ordering::Acquire)
+    }
+
+    /// Reads the person's choices and their own plugins again. Such a plugin
+    /// starts with the next Discord, as every one does. Takes a while: not on
+    /// Discord's UI thread.
+    fn reload(&self) -> &'static str {
+        let mut found = (self.find)(&self.home);
+        let mut choices = lock(&self.choices);
+        let read = choices.reload();
+        let mut all = lock(&self.plugins);
+        let live = |l: &&&'static Listed| !l.gone.load(Ordering::Acquire);
+        for l in all.iter().filter(live).filter(|l| !l.custom) {
+            choices.load_options(std::slice::from_ref(l.plugin));
+        }
+        let before: Vec<&'static Listed> = all.iter().filter(live).filter(|l| l.custom).copied().collect();
+        let (mut new, mut changed) = (0, 0);
+        for l in all.iter().filter(|l| l.custom) {
+            // An unchanged one is the same as last time.
+            let at = found.iter().position(|p| std::ptr::eq(*p, l.plugin));
+            l.gone.store(at.is_none(), Ordering::Release);
+            if let Some(at) = at {
+                found.remove(at);
+                choices.load_options(std::slice::from_ref(l.plugin));
+                new += usize::from(!before.iter().any(|b| b.plugin.id == l.plugin.id));
+            }
+        }
+        for plugin in found {
+            let mut l = listed(plugin, true, &choices, |role| self.roles.contains(role));
+            // What runs now is what was there at the start.
+            l.was_on = all.iter().any(|old| old.plugin.id == plugin.id && old.was_on);
+            l.later = true;
+            match before.iter().any(|b| b.plugin.id == plugin.id) {
+                true => changed += 1,
+                false => new += 1,
+            }
+            all.push(Box::leak(Box::new(l)));
+        }
+        let still = |id: &str| all.iter().any(|l| l.custom && l.plugin.id == id && !l.gone.load(Ordering::Acquire));
+        let gone = before.iter().filter(|b| !still(b.plugin.id)).count();
+        let found = told_found(new, changed, gone);
+        match read {
+            Ok(()) => found,
+            Err(e) => {
+                log::append(&format!("ruscord.json was not read again: {e}"));
+                list::kept(format!("ruscord.json could not be read, so what is on stays as it was. {found}"))
+            }
+        }
+    }
+
+    /// Reads the folder on a thread of its own. `told`: the page says what was
+    /// found.
+    fn begin_reload(&'static self, told: bool) {
+        if self.reloading.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.looked.store(true, Ordering::Release);
+        std::thread::spawn(move || {
+            let found = log::safely("settings", "a reload", || Some(self.reload())).unwrap_or("The folder could not be read. The log says why.");
+            if told {
+                with_pages(|p| p.found(Some(found)));
+            }
+            self.reloading.store(false, Ordering::Release);
+        });
     }
 
     /// The window that a click opens, and what opens it. `None` if the action
@@ -187,19 +321,24 @@ impl Ui {
     fn window(&self, action: Action) -> Option<(OpenWindow, modal::Window)> {
         let window = match action {
             Action::Info(index) => {
-                let plugin = self.plugins.get(index)?.plugin;
-                let problem = self.row(index, &lock(&self.choices), false).problem();
+                let (plugin, problem) = self.with_problem(index)?;
                 InfoWindow { plugin, problem }.window()
             }
             Action::Window(index) => {
-                let l = self.plugins.get(index).filter(|l| !l.plugin.options.is_empty())?;
+                let l = self.plugin(index).filter(|l| !l.plugin.options.is_empty())?;
+                let (_, problem) = self.with_problem(index)?;
                 let (kit, _) = self.draw.as_ref()?;
                 let controls = Controls { switch_row: kit.switch_row, field: kit.field };
-                PluginWindow::new(l.plugin, l.option_ids, controls, save_option).window()
+                PluginWindow::new(l.plugin, problem, l.option_ids, controls, save_option).window()
             }
             _ => return None,
         };
         Some((self.open_window?, window))
+    }
+
+    fn with_problem(&self, index: usize) -> Option<(&'static Plugin, Option<&'static str>)> {
+        let l = self.plugin(index)?;
+        Some((l.plugin, row(index, l, &lock(&self.choices), false).problem()))
     }
 
     fn clicks(&self) -> Clicks {
@@ -224,7 +363,8 @@ impl Ui {
                 let boxes = kit.boxes.map(|b| Boxes { colors: b.colors.map(color), ..b });
                 let floats = kit.floats.map(|f| Floats { background: color(f.background), ..f });
                 let search = with_pages(|p| p.view().search);
-                Some(draw(&Kit { boxes, floats, ..*kit }, text, &search, Colors { strong: color(at.strong), muted: color(at.muted) }, theme))
+                let accents = kit.accents.map(|a| a.map(color));
+                Some(draw(&Kit { boxes, floats, accents, ..*kit }, text, &search, Colors { strong: color(at.strong), muted: color(at.muted) }, theme))
             }
             (None, Some(placeholder)) => Some(placeholder(&SmolStr::new(PAGES[page]), theme)),
             (None, None) => None,
@@ -232,10 +372,32 @@ impl Ui {
     }
 
     fn available(&self, index: usize) -> Option<&'static Plugin> {
-        self.plugins.get(index).filter(|l| l.available).map(|l| l.plugin)
+        self.plugin(index).filter(|l| l.available).map(|l| l.plugin)
+    }
+
+    fn turn_all(&self, on: bool) {
+        let mut choices = lock(&self.choices);
+        // The person's own are left out: each has a warning of its own to read
+        // before its file may run.
+        let these: Vec<_> = self.listed().into_iter().enumerate().filter(|(_, l)| l.available && !l.custom && !choices.runs(l.plugin)).collect();
+        let new: Vec<_> = these.iter().filter(|(_, l)| !choices.agreed(l.plugin)).map(|&(index, _)| index).collect();
+        let saved = match on {
+            true => choices.agree_all(&these.iter().map(|(_, l)| l.plugin).collect::<Vec<_>>()),
+            false => choices.none(),
+        };
+        drop(choices);
+        if on && saved.is_ok() {
+            with_pages(|p| new.into_iter().for_each(|index| p.tell(index)));
+        }
+        log::append(&match saved {
+            Ok(()) => format!("all plugins: {} from the next start", list::on_off(on)),
+            Err(e) => format!("all plugins: the choice was not saved: {e}"),
+        });
     }
 
     fn act(&'static self, action: Action) {
+        // It was read by now, and may no longer be true.
+        with_pages(|p| p.found(None));
         match action {
             Action::Toggle(index) => {
                 let Some(plugin) = self.available(index) else { return };
@@ -262,7 +424,16 @@ impl Ui {
                 tell(plugin, false, saved);
             }
             Action::Show(filter) => with_pages(|p| p.show(filter)),
-            Action::Choose => with_pages(|p| p.choose()),
+            Action::Choose(list) => with_pages(|p| p.choose(list)),
+            Action::Tag(number) => with_pages(|p| p.show_tag(tags::named(number))),
+            Action::All(on) => self.turn_all(on),
+            Action::OpenPluginsFolder => {
+                std::thread::spawn(|| match (self.make_folder)(&self.home) {
+                    Ok(folder) => (self.open)(&folder),
+                    Err(e) => log::append(&format!("there is no plugins folder: {e}")),
+                });
+            }
+            Action::Reload => self.begin_reload(true),
             // Handled where Discord's window is known, and in ours.
             Action::Info(_) | Action::Window(_) | Action::Option(_) => {}
             Action::Restart => {
@@ -270,7 +441,7 @@ impl Ui {
                 if self.guard.leaving.swap(true, Ordering::AcqRel) {
                     return;
                 }
-                log::append("Discord restarts, as asked on the Plugins page");
+                log::append("Discord restarts, as asked in the settings");
                 // Every change is written while this is held, so all of them
                 // are in their file now.
                 drop(lock(&self.choices));
@@ -283,10 +454,35 @@ impl Ui {
                     self.guard.leaving.store(false, Ordering::Release);
                 });
             }
+            Action::LookForUpdate => self.updates.look(),
+            Action::Update => self.updates.get(),
+            Action::WhatsNew => self.updates.show_news(),
             Action::OpenLogFolder => {
                 std::thread::spawn(|| (self.open)(&self.log_folder));
             }
         }
+    }
+}
+
+/// `told`: with its notice.
+fn row(index: usize, l: &Listed, choices: &Choices, told: bool) -> PluginRow {
+    PluginRow {
+        index,
+        name: l.plugin.name,
+        description: l.plugin.description,
+        tags: l.tags,
+        custom: l.custom,
+        switch_id: l.switch_id,
+        info_id: l.info_id,
+        window_id: l.window_id,
+        off_id: l.off_id,
+        settings: !l.plugin.options.is_empty(),
+        on: choices.runs(l.plugin),
+        paused: choices.paused(l.plugin),
+        available: l.available,
+        // What did not start was the file from before.
+        failed: !l.later && plugins::failed(l.plugin.id),
+        notice: l.plugin.notice.filter(|_| told),
     }
 }
 
@@ -312,16 +508,18 @@ fn tell(plugin: &Plugin, on: bool, saved: Result<(), String>) {
 
 fn open_in_explorer(folder: &Path) {
     let Some(windows) = std::env::var_os("SystemRoot") else {
-        return log::append("could not open the log folder: SystemRoot is not set");
+        return log::append("could not open a folder: SystemRoot is not set");
     };
     // Always in quotes: Explorer also splits its arguments at commas.
     let mut quoted = OsString::from("\"");
     quoted.push(folder);
     quoted.push("\"");
     if let Err(e) = std::process::Command::new(Path::new(&windows).join("explorer.exe")).raw_arg(quoted).spawn() {
-        log::append(&format!("could not open the log folder: {e}"));
+        log::append(&format!("could not open a folder: {e}"));
     }
 }
+
+const RUNNING: &str = env!("CARGO_PKG_VERSION");
 
 static UI: OnceLock<Ui> = OnceLock::new();
 static OPEN: Mutex<Option<Pages>> = Mutex::new(None);
@@ -358,6 +556,10 @@ struct Guard {
     leaving: AtomicBool,
     until: Mutex<Option<Instant>>,
 }
+
+/// Their places in `PAGES`.
+const PLUGINS_PAGE: usize = 1;
+const ABOUT: usize = 2;
 
 const WATCH: Duration = Duration::from_secs(10);
 const STEP_SIDEBAR: u8 = 0;
@@ -463,13 +665,58 @@ extern "C-unwind" fn clicked(data: usize, _window: *mut c_void, app: *mut c_void
     let page = data.wrapping_sub(1);
     let target = safely("a click", || {
         let u = UI.get().filter(|u| page < PAGES.len() && u.guard.first(STEP_CLICK))?;
-        Some((u.notify, with_pages(|p| p.click(page))?))
+        let id = with_pages(|p| p.click(page))?;
+        if page == ABOUT {
+            u.updates.opened();
+        }
+        if page == PLUGINS_PAGE && !u.looked.load(Ordering::Acquire) {
+            u.begin_reload(false);
+        }
+        Some((u.notify, id))
     });
     if let Some((notify, id)) = target {
         // Only redraws. Discord's page change, which reports the page, is
         // never called.
         unsafe { notify(app, id[0], id[1]) };
+        follow_update(app, id);
     }
+}
+
+/// How often the page is drawn again while there is work on another thread.
+const FOLLOW: Duration = Duration::from_millis(250);
+
+thread_local! {
+    /// The settings screen that is drawn again while the work goes on.
+    static FOLLOWED: Cell<Option<[u32; 2]>> = const { Cell::new(None) };
+}
+
+/// The work is on a thread of its own, which must not touch Discord. So the
+/// page looks by itself for news, until there is no more work or it is closed.
+fn follow_update(app: *mut c_void, id: [u32; 2]) {
+    if UI.get().is_some_and(Ui::is_busy) && FOLLOWED.get() != Some(id) {
+        FOLLOWED.set(Some(id));
+        later::notify_after(FOLLOW, followed, app, id);
+    }
+}
+
+unsafe extern "C-unwind" fn followed(app: *mut c_void, a: u32, b: u32) {
+    let id = [a, b];
+    if FOLLOWED.get() != Some(id) {
+        return;
+    }
+    let next = safely("news of an update", || {
+        let u = UI.get()?;
+        let open = with_pages(|p| matches!(p.page(), Some(PLUGINS_PAGE | ABOUT)) && p.host() == Some(id));
+        // Asked before the page is drawn, so that the end is drawn too.
+        open.then(|| (u.notify, u.is_busy()))
+    });
+    if let Some((notify, busy)) = next {
+        notify(app, a, b);
+        if busy {
+            return later::notify_after(FOLLOW, followed, app, id);
+        }
+    }
+    FOLLOWED.set(None);
 }
 
 unsafe extern "C-unwind" fn page_view(content: *const Content, title: *const SmolStr, theme: *const u8) -> El {
@@ -542,6 +789,7 @@ unsafe extern "C-unwind" fn message(this: *mut c_void, msg: *const Carried, wind
     });
     if let Some((notify, id)) = target {
         notify(app, id[0], id[1]);
+        follow_update(app, id);
     }
 }
 
@@ -594,16 +842,25 @@ impl Host<'_> {
             cut: self.cut().map_err(|e| told("cards of one height", e)).ok(),
             one_line: self.call("lists.truncate").ok(),
             opacity: self.call("kit.opacity").ok(),
+            accents: self.accents().map_err(|e| told("colours for links", e)).ok(),
         };
         Ok((kit, Colors { strong: self.constant("theme.text_strong")?, muted: self.constant("theme.text_muted")? }))
     }
 
     unsafe fn icons(&self) -> Result<Icons, String> {
         // Only then Discord has their files.
-        for name in ["icon.Settings", "icon.CircleInformation"] {
+        for name in ["icon.Settings", "icon.CircleInformation", "icon.Folder", "icon.Refresh"] {
             self.constant(name)?;
         }
         Ok(Icons { put: self.call("presence.icon")?, items_center: self.call("modal.items_center")?, tooltip: self.call("format-bar.tooltip").ok() })
+    }
+
+    fn accents(&self) -> Result<Accents, String> {
+        Ok(Accents {
+            link: self.constant("theme.text_link")?,
+            main: self.constant("theme.primary_background")?,
+            main_text: self.constant("theme.primary_text")?,
+        })
     }
 
     unsafe fn floats(&self) -> Result<Floats, String> {
@@ -707,8 +964,10 @@ pub unsafe fn arm(plan: &CategoryPlan, host: &Host, info: &AboutInfo, home: &Pat
     let grow = host.call("list.grow")?;
     let notify = host.call("app.notify")?;
     let page_click = host.get("settings.row_click")?.0;
+    later::init(host);
     let choices = Choices::load(home);
-    let plugins = listed(PLUGINS, &choices, |role| host.get(role).is_ok());
+    let roles: HashSet<String> = host.report.functions.iter().filter(|f| host.get(&f.name).is_ok()).map(|f| f.name.clone()).collect();
+    let plugins = all_listed(PLUGINS, custom::find_on(&choices), &choices, |role| roles.contains(role));
 
     let mut installed: Vec<Hook> = Vec::new();
     if let Some((kit, _)) = &mut draw {
@@ -726,8 +985,15 @@ pub unsafe fn arm(plan: &CategoryPlan, host: &Host, info: &AboutInfo, home: &Pat
         notify,
         page_click,
         themes: keep(themes()),
-        plugins,
+        plugins: Mutex::new(plugins),
+        roles,
+        find: custom::find,
+        make_folder: custom::make_folder,
+        reloading: AtomicBool::new(false),
+        looked: AtomicBool::new(false),
+        home: home.to_owned(),
         about: keep(about(info)),
+        updates: Updates::new(RUNNING, Box::new(GitHub::new(home, own_folder(), RUNNING))),
         icons: ["icon.PaintPalette", "icon.PuzzlePiece", "icon.CircleInformation"].map(|name| host.icon(name)),
         after_crash,
         choices: Mutex::new(choices),
@@ -755,6 +1021,7 @@ pub unsafe fn arm(plan: &CategoryPlan, host: &Host, info: &AboutInfo, home: &Pat
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::update::tests as update_tests;
     use crate::settings::draw::SwitchOpts;
     use crate::settings::entry::Click;
     use crate::host::testing::image;
@@ -853,6 +1120,7 @@ mod tests {
         cut: None,
         one_line: None,
         opacity: None,
+        accents: None,
     };
 
     /// With everything a page can have. Only the warning is logged.
@@ -891,6 +1159,9 @@ mod tests {
         Plugin { id: "c", name: "Gamma", origin: Origin::TEST, description: "Does c.", needs: &["there"], notice: Some("Tells x."), options: &[&LATER, &NOW], start: |_| Ok(()), status: None },
     ];
 
+    /// The plugins that stand in the person's folder.
+    static OWN: Mutex<Vec<&'static Plugin>> = Mutex::new(Vec::new());
+
     /// What the opener was asked for, and whether it may finish.
     static OPENED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
     static MAY_OPEN: AtomicBool = AtomicBool::new(false);
@@ -927,8 +1198,15 @@ mod tests {
             notify,
             page_click: page_click as Click as usize,
             themes: keep(themes()),
-            plugins: listed(&TEST_PLUGINS, &choices, |role| role == "there"),
+            plugins: Mutex::new(all_listed(&TEST_PLUGINS, vec![], &choices, |role| role == "there")),
+            roles: HashSet::from(["there".into()]),
+            find: |_| lock(&OWN).clone(),
+            make_folder: custom::make_folder,
+            reloading: AtomicBool::new(false),
+            looked: AtomicBool::new(true),
+            home: home.into(),
             about: keep(about(&info)),
+            updates: update_tests::fake().1,
             icons: [Some(0x1B5), None, Some(0x7B)],
             after_crash: false,
             choices: Mutex::new(choices),
@@ -1062,7 +1340,8 @@ mod tests {
         let home = temp_home("session");
         // Turned on when Discord still had what it needs.
         std::fs::write(home.join("ruscord.json"), r#"{ "plugins": { "b": true, "c": true } }"#).unwrap();
-        assert!(UI.set(test_ui(Some(full_kit()), &home)).is_ok());
+        let (world, updates) = update_tests::fake();
+        assert!(UI.set(Ui { updates, ..test_ui(Some(full_kit()), &home) }).is_ok());
         MESSAGE.store(original_message as OnMessage as usize, Ordering::Release);
         HEADER.store(original_header as Header as usize, Ordering::Release);
         CATEGORIES.store(original_categories as Categories as usize, Ordering::Release);
@@ -1100,7 +1379,8 @@ mod tests {
         assert_eq!(selected(&sidebar([7, 9])), [0, 0, 0, 0, 0, 1, 0, 0]);
         assert_eq!(view(100), 3);
         let about = calls();
-        assert_eq!(about[..2], ["sidebar of 8", "About"]);
+        assert_eq!(about[..4], ["sidebar of 8", "About", "Updates", "You have Ruscord 1.1.0. It looks for new versions by itself while Discord runs."]);
+        assert_eq!(about[4..6], ["Check for updates", "^ link"]);
         assert_eq!(about[about.len() - 3..], ["Open log folder", "^ link", "frame us-page 4 true"]);
 
         // Discord's own messages reach it as they came.
@@ -1113,7 +1393,7 @@ mod tests {
         settled(&home);
 
         // The log folder opens in its own time. Discord doesn't wait for it.
-        click(0);
+        click(1);
         assert!(watched(), "first message of ours");
         assert_eq!(calls(), ["redraw 7:9 in 44"]);
         assert!(lock(&OPENED).is_empty());
@@ -1133,7 +1413,7 @@ mod tests {
         const GAMMA: [&str; 2] = ["ruscord-switch-c on=0 disabled=0", "Does c."];
         let page_with = |alpha: &str, gamma: &[&str]| {
             assert_eq!(view(100), 3);
-            // The information of each one, and a gear only for the one with options.
+            // One icon each: a gear for the one with options.
             const INFO: [&str; 2] = ["icons/CircleInformation.svg", "^ link"];
             const GEAR: [&str; 2] = ["icons/Settings.svg", "^ link"];
             let beta = ["Beta", "ruscord-switch-b on=0 disabled=1", "Not available in this Discord version."];
@@ -1143,17 +1423,18 @@ mod tests {
                 (true, true) => &["warning", BAR, "Please restart Discord to apply your changes: Alpha, Gamma."],
                 (true, false) => &["warning", BAR, "Please restart Discord to apply your changes: Alpha."],
                 (false, true) => &["warning", BAR, "Please restart Discord to apply your changes: Gamma."],
-                (false, false) => &["Plugin Management", "Turn on what you like. Changes apply the next time Discord starts."],
+                (false, false) => &[],
             };
             const PAUSES: [&str; 3] =
                 ["warning", "Some plugins are paused", "Gamma is paused: its internet warning changed. Turn it on again to use it."];
-            let top = match (gamma == PAUSED, top[0]) {
-                (true, "warning") => [top, &PAUSES].concat(),
-                (true, _) => PAUSES.to_vec(),
-                (false, _) => top.to_vec(),
-            };
-            let filters = ["Filters", "Show All", "\u{25BE}", "^ link", "Plugins"];
-            assert_eq!(calls(), [&["Plugins"], &top[..], &filters, &INFO, &["Alpha", alpha, "Does a."], &INFO, &beta, &GEAR, &INFO, &["Gamma"], gamma, &["frame us-page 4 true"]].concat());
+            let pauses: &[&str] = if gamma == PAUSED { &PAUSES } else { &[] };
+            let on = [alpha, gamma[0]].iter().filter(|s| s.contains("on=1")).count();
+            let summary = format!("{on} of 3 are on. The gear opens the settings of a plugin.");
+            const BUTTONS: [&str; 10] =
+                ["Enable All", "^ link", "Disable All", "^ link", "icons/Folder.svg", "Plugins Folder", "^ link", "icons/Refresh.svg", "Reload", "^ link"];
+            let filters = ["Show All", "\u{25BE}", "^ link"];
+            let want = [&["Plugins", &summary], &BUTTONS[..], top, pauses, &filters, &INFO, &["Alpha", alpha, "Does a."], &INFO, &beta, &GEAR, &["Gamma"], gamma, &["frame us-page 4 true"]].concat();
+            assert_eq!(calls(), want);
         };
         let page = |alpha: &str| page_with(alpha, &GAMMA);
         let saved = |id: &str| Choices::load(&home).is_on(id);
@@ -1161,21 +1442,21 @@ mod tests {
         page_with(off, &PAUSED);
 
         // A click toggles, saves and redraws.
-        click(2);
+        click(6);
         assert_eq!(calls(), ["redraw 7:9 in 44"]);
         assert!(saved("a"));
         page_with(on, &PAUSED);
 
         // Two clicks end where they started, also without a redraw between.
-        click(2);
+        click(6);
         assert!(!saved("a"));
-        click(2);
+        click(6);
         assert_eq!(calls(), ["redraw 7:9 in 44", "redraw 7:9 in 44"]);
         assert!(saved("a"));
         page_with(on, &PAUSED);
 
         // An unavailable plugin keeps its choice.
-        click(4);
+        click(8);
         assert!(saved("b"));
         calls();
         page_with(on, &PAUSED);
@@ -1188,14 +1469,14 @@ mod tests {
         let redraw = ["redraw 7:9 in 44"];
         assert!(!runs(), "it does not start before the person was told");
         // It can be kept off without that, and then is off like any other.
-        click(8);
+        click(11);
         assert_eq!(calls(), redraw);
         let c = Choices::load(&home);
         assert!(!c.is_on("c") && !c.agreed(&TEST_PLUGINS[2]));
         page(on);
         lock(&UI.get().unwrap().choices).set("c", true).unwrap();
         page_with(on, &PAUSED);
-        click(7);
+        click(10);
         assert_eq!(calls(), redraw);
         assert!(runs());
         // A click that comes late does not turn it off.
@@ -1204,15 +1485,15 @@ mod tests {
         assert!(runs());
         page_with(on, &TOLD);
         // It stays there until the page is left, and only while it is on.
-        click(2);
-        click(2);
+        click(6);
+        click(6);
         calls();
         page_with(on, &TOLD);
-        click(7);
+        click(10);
         assert!(!runs());
         calls();
         page(on);
-        click(7);
+        click(10);
         calls();
         page_with(on, &TOLD);
         clicked(3, std::ptr::null_mut(), 5 as *mut c_void);
@@ -1220,20 +1501,20 @@ mod tests {
         calls();
         page_with(on, &ON);
         // What was said is not said again.
-        click(7);
+        click(10);
         calls();
         page(on);
-        click(7);
+        click(10);
         assert!(runs());
         calls();
         page_with(on, &ON);
-        click(7);
+        click(10);
         calls();
         page(on);
 
         // A click on an icon opens a window, and changes nothing.
         settled(&home);
-        for (n, title) in [(1, "Alpha"), (3, "Beta"), (6, "Gamma"), (5, "Gamma Settings")] {
+        for (n, title) in [(5, "Alpha"), (7, "Beta"), (9, "Gamma Settings")] {
             click(n);
             assert_eq!(calls(), [format!("window {title:?} 43 44")]);
             assert!(watched(), "first window");
@@ -1254,7 +1535,7 @@ mod tests {
         // A choice that cannot be saved is not shown either.
         std::fs::remove_file(home.join("ruscord.json")).unwrap();
         std::fs::create_dir_all(home.join("ruscord.json").join("x")).unwrap();
-        click(2);
+        click(6);
         assert_eq!(calls(), ["redraw 7:9 in 44"]);
         page(on);
         settled(&home);
@@ -1274,15 +1555,15 @@ mod tests {
         assert_eq!(calls(), ["redraw 7:9 in 44"]);
         assert_eq!(listed(), (field("gam"), vec![2]));
         // The list of filters opens, and closes with a choice.
-        click(0);
+        click(4);
         assert_eq!(listed(), (field("gam"), vec![2]));
-        click(2);
+        click(6);
         assert_eq!(listed(), (field("gam"), vec![]), "it is off");
         say(field::tests::x());
         assert_eq!(listed(), (field(""), vec![0]), "only what is on");
-        click(0);
+        click(4);
         listed();
-        click(3);
+        click(7);
         assert_eq!(listed(), (field(""), vec![1, 2]));
         // Discord's own settings search is not touched.
         let theirs = field::tests::typed("x");
@@ -1310,6 +1591,56 @@ mod tests {
         assert_eq!(selected(&sidebar([7, 9]))[..6], [1, 0, 0, 0, 0, 0]);
         assert_eq!(view(101), 1);
         assert_eq!(calls(), ["sidebar of 8", "discord's page"]);
+
+        // An update, from the first click on. The page is drawn again by
+        // itself while there is work, and once more when it is done.
+        let work = || UI.get().unwrap().is_busy();
+        let follow = || unsafe { followed(44 as _, 7, 9) };
+        let shows = |text: &str| {
+            calls();
+            view(101);
+            calls().iter().any(|c| c == text)
+        };
+        clicked(3, std::ptr::null_mut(), 44 as _);
+        assert_eq!(FOLLOWED.get(), Some([7, 9]), "it is found out if one waits already");
+        update_tests::until(|| !work());
+        follow();
+        assert_eq!((FOLLOWED.get(), calls().last().unwrap().as_str()), (None, redraw[0]));
+        let page = "https://github.com/kneco6/ruscord/releases/tag/v1.2.0".to_string();
+        lock(&world.looks).push(Ok(Some(("1.2.0".into(), page.clone()))));
+        lock(&world.gets).push(Ok(()));
+        assert!(shows("Check for updates"));
+        let hold = lock(&world.hold);
+        click(0);
+        assert_eq!(calls(), redraw);
+        assert!(shows("Looking for updates..."));
+        follow();
+        assert_eq!((calls(), FOLLOWED.get()), (vec![redraw[0].to_string()], Some([7, 9])), "it goes on");
+        drop(hold);
+        update_tests::until(|| !work());
+        follow();
+        assert_eq!(FOLLOWED.get(), None);
+        assert!(shows("New version found: Ruscord 1.2.0"));
+        // The link, then the button.
+        click(0);
+        update_tests::until(|| *lock(&world.shown) == [page.clone()]);
+        assert!(shows("See what's new"));
+        let hold = lock(&world.hold);
+        click(1);
+        assert!(shows("Downloading Ruscord 1.2.0..."));
+        assert_eq!(UI.get().unwrap().can_restart(), CanRestart::No, "a restart would lose it");
+        // A page without news is not drawn for it, and the download goes on.
+        clicked(1, std::ptr::null_mut(), 44 as _);
+        calls();
+        follow();
+        assert_eq!((calls(), FOLLOWED.get()), (vec![], None));
+        drop(hold);
+        update_tests::until(|| !work());
+        clicked(3, std::ptr::null_mut(), 44 as _);
+        assert!(shows("Ruscord 1.2.0 is ready"));
+        // An old timer does nothing.
+        follow();
+        assert_eq!(calls(), [""; 0]);
 
         // Closed with About open, then opened again: a Discord page. The bar
         // is drawn before that is known, and leaves it to be found out.
@@ -1358,7 +1689,7 @@ mod tests {
         let home = temp_home("waits");
         std::fs::write(home.join("ruscord.json"), r#"{ "plugins": { "o": true }, "options": { "o": { "waits": true } } }"#).unwrap();
         let mut choices = Choices::load(&home);
-        let l = listed(&ONE, &choices, |_| true).pop().unwrap();
+        let l = listed(&ONE[0], false, &choices, |_| true);
         assert!(WAITS.on() && !l.changed(&choices), "as it was saved");
         choices.set_option(&ONE[0], &FREE, true.into()).unwrap();
         assert!(!l.changed(&choices));
@@ -1371,14 +1702,180 @@ mod tests {
         assert!(!l.changed(&choices), "back where it was");
 
         choices.set("o", false).unwrap();
-        let l = listed(&ONE, &choices, |_| true).pop().unwrap();
+        let l = listed(&ONE[0], false, &choices, |_| true);
         choices.set_option(&ONE[0], &WAITS, false.into()).unwrap();
         assert!(!l.changed(&choices), "it is off anyway");
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// Our Plugins page is open, without anything drawn.
+    fn open_plugins() {
+        with_pages(|p| {
+            *p = Pages::default();
+            p.sidebar(Some([7, 9]));
+            p.content(1);
+            p.click(PLUGINS_PAGE);
+        });
+    }
+
+    fn top_text(u: &Ui) -> &'static str {
+        match u.says(1)[0] {
+            Shown::Top { text, .. } => text,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn all_plugins_are_turned_on_or_off_at_once() {
+        let _slots = lock(&SLOTS);
+        static MINE: Plugin = Plugin { id: "mine", name: "Mine", origin: Origin::TEST, description: "", needs: &[], notice: Some("Trust it?"), options: &[], start: |_| Ok(()), status: None };
+        let home = temp_home("all");
+        let u: &'static Ui = Box::leak(Box::new(test_ui(Some(full_kit()), &home)));
+        lock(&u.plugins).push(Box::leak(Box::new(listed(&MINE, true, &lock(&u.choices), |_| true))));
+        open_plugins();
+        u.act(Action::All(true));
+        let c = Choices::load(&home);
+        assert_eq!(TEST_PLUGINS.iter().map(|p| c.runs(p)).collect::<Vec<_>>(), [true, false, true], "Beta cannot run");
+        assert!(!c.is_on("mine"), "the person's own needs a click of its own");
+        let notes = || u.says(1).iter().filter_map(|s| if let Shown::Card(s, Some(n)) = s { Some((s.name, n.text)) } else { None }).collect::<Vec<_>>();
+        assert_eq!(notes(), [("Gamma", "Tells x.")], "the notice is told");
+        u.act(Action::All(true));
+        u.act(Action::Toggle(3));
+        assert_eq!(notes(), [("Gamma", "Tells x."), ("Mine", "Trust it?")]);
+        assert!(Choices::load(&home).is_on("mine"));
+
+        u.act(Action::All(false));
+        let c = Choices::load(&home);
+        assert!(!["a", "b", "c", "mine"].iter().any(|id| c.is_on(id)));
+        assert!(top_text(u).starts_with("0 of 4 are on."));
+        with_pages(|p| *p = Pages::default());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_reload_finds_the_plugins_of_the_person() {
+        let _slots = lock(&SLOTS);
+        fn mine(id: &'static str, name: &'static str, notice: &'static str) -> &'static Plugin {
+            Box::leak(Box::new(Plugin { id, name, origin: Origin::TEST, description: "", needs: &["there"], notice: Some(notice), options: &[], start: |_| Ok(()), status: None }))
+        }
+        let home = temp_home("reload");
+        let u: &'static Ui = Box::leak(Box::new(test_ui(Some(full_kit()), &home)));
+        open_plugins();
+        let reload = |own: &[&'static Plugin]| {
+            *lock(&OWN) = own.to_vec();
+            u.act(Action::Reload);
+            update_tests::until(|| !u.is_busy());
+            top_text(u).split_once("of a plugin.").unwrap().1.trim()
+        };
+        let cards = || u.says(1).iter().filter_map(|s| if let Shown::Card(s, _) = s { Some((s.name, s.on, s.enabled)) } else { None }).collect::<Vec<_>>();
+        const REST: [(&str, bool, bool); 3] = [("Alpha", false, true), ("Beta", false, false), ("Gamma", false, true)];
+        assert_eq!(reload(&[]), "Nothing new was found.");
+        let first = mine("m", "bravo", "File 1");
+        assert_eq!(reload(&[first]), "1 new plugin was found.");
+        assert_eq!(cards(), [REST[0], REST[1], ("bravo", false, true), REST[2]], "by name, and off");
+        assert_eq!(reload(&[first]), "Nothing new was found.");
+        // Its number is the next one, whatever its place on the page.
+        u.act(Action::Toggle(3));
+        assert_eq!(top_text(u), "1 of 4 are on. The gear opens the settings of a plugin.", "what was found is no news any more");
+        assert!(u.says(1).iter().any(|s| matches!(s, Shown::Notice { text: "Please restart Discord to apply your changes: bravo.", .. })));
+
+        // Another file with the same id waits for the person.
+        let second = mine("m", "bravo", "File 2");
+        assert_eq!(reload(&[second]), "1 plugin has changed.");
+        assert_eq!(cards()[2], ("bravo", false, true));
+        assert!(u.says(1).iter().any(|s| matches!(s, Shown::Notice { title: "Some plugins are paused", .. })));
+        // A late click on the old one does nothing.
+        u.act(Action::Toggle(3));
+        assert!(!Choices::load(&home).runs(second));
+        assert_eq!(reload(&[]), "1 plugin is gone.");
+        assert_eq!(cards(), REST);
+        // Back as it was at first, which the person knows.
+        assert_eq!(reload(&[first, mine("n", "November", "x")]), "2 new plugins were found.");
+        assert!(cards().contains(&("bravo", true, true)));
+
+        // One that runs, and is not there any more, runs until a restart.
+        let runs = Listed { was_on: true, ..listed(mine("r", "Romeo", "x"), true, &lock(&u.choices), |_| true) };
+        lock(&u.plugins).push(Box::leak(Box::new(runs)));
+        reload(&[]);
+        assert!(!cards().iter().any(|c| c.0 == "Romeo"));
+        assert!(u.says(1).iter().any(|s| matches!(s, Shown::Notice { text: "Please restart Discord to apply your changes: Romeo.", .. })));
+
+        // A file that cannot be read changes nothing.
+        u.act(Action::Toggle(0));
+        let file = home.join("ruscord.json");
+        std::fs::write(&file, "{ oh").unwrap();
+        assert!(reload(&[]).starts_with("ruscord.json could not be read, so what is on stays as it was."));
+        assert!(lock(&u.choices).is_on("a") && std::fs::read(&file).unwrap() == b"{ oh");
+
+        // What was changed in the file counts, too.
+        std::fs::write(home.join("ruscord.json"), r#"{ "plugins": { "a": true } }"#).unwrap();
+        reload(&[]);
+        assert_eq!(cards(), [("Alpha", true, true), REST[1], REST[2]]);
+        lock(&OWN).clear();
+        with_pages(|p| *p = Pages::default());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// With the real reader of the folder.
+    #[test]
+    fn a_reload_reads_the_folder() {
+        let _slots = lock(&SLOTS);
+        let home = temp_home("folder-read");
+        let mut u = test_ui(Some(full_kit()), &home);
+        u.find = custom::find;
+        let u: &'static Ui = Box::leak(Box::new(u));
+        open_plugins();
+        let reload = || {
+            u.act(Action::Reload);
+            update_tests::until(|| !u.is_busy());
+            top_text(u).split_once("of a plugin.").unwrap().1.trim()
+        };
+        // The page looks by itself when it is first opened, and says nothing.
+        u.looked.store(false, Ordering::Release);
+        u.begin_reload(false);
+        update_tests::until(|| !u.is_busy());
+        assert!(u.looked.load(Ordering::Acquire) && top_text(u).ends_with("of a plugin."));
+        assert_eq!(reload(), "Nothing new was found.");
+        let folder = custom::make_folder(&home).unwrap().join("mine");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("plugin.json"), r#"{ "id": "mine", "name": "Bravo", "description": "Does it.", "author": "Di", "tags": ["Fun"], "dll": "mine.dll", "interface": 1 }"#).unwrap();
+        std::fs::write(folder.join("mine.dll"), "one").unwrap();
+        assert_eq!(reload(), "1 new plugin was found.");
+        let l = u.plugin(3).unwrap();
+        assert_eq!((l.plugin.id, l.tags, l.custom, l.available), ("custom:mine", &["Fun"][..], true, true));
+        u.act(Action::Toggle(3));
+        assert!(Choices::load(&home).runs(l.plugin), "the person agreed to this file");
+        assert_eq!(reload(), "Nothing new was found.");
+
+        std::fs::write(folder.join("mine.dll"), "two").unwrap();
+        assert_eq!(reload(), "1 plugin has changed.");
+        let l = u.plugin(4).unwrap();
+        let choices = Choices::load(&home);
+        assert!(choices.paused(l.plugin) && !choices.runs(l.plugin), "another file waits for the person");
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(reload(), "1 plugin is gone.");
+        with_pages(|p| *p = Pages::default());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn the_plugins_folder_is_made_and_opened() {
+        let _slots = lock(&SLOTS);
+        static SHOWN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+        let home = temp_home("folder");
+        let mut u = test_ui(Some(full_kit()), &home);
+        u.open = |folder| lock(&SHOWN).push(folder.into());
+        let u: &'static Ui = Box::leak(Box::new(u));
+        u.act(Action::OpenPluginsFolder);
+        update_tests::until(|| !lock(&SHOWN).is_empty());
+        assert_eq!(*lock(&SHOWN), [home.join("plugins")]);
+        assert!(home.join("plugins").is_dir());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn a_click_restarts_once_and_leaves_no_marker() {
+        let _slots = lock(&SLOTS);
         static RUNS: Mutex<usize> = Mutex::new(0);
         static MAY_END: AtomicBool = AtomicBool::new(false);
         let home = temp_home("restart");
@@ -1399,6 +1896,7 @@ mod tests {
         };
         let u: &'static Ui = Box::leak(Box::new(u));
         lock(&u.choices).set("a", true).unwrap();
+        // The first below the heading.
         let top = || u.says(1)[1];
         let runs = || *lock(&RUNS);
         let until = |what: &dyn Fn() -> bool| {

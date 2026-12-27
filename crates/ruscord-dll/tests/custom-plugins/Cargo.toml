@@ -1,0 +1,35 @@
+[package]
+name = "custom-plugins"
+version = "0.0.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Plugins that tests/custom.rs builds and loads"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+ruscord-plugin = { path = "../../../ruscord-plugin" }
+
+[[example]]
+name = "hooks"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "fails"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "panics"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "crashes"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "nothing"
+crate-type = ["cdylib"]
+
+[workspace]

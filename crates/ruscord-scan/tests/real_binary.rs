@@ -49,7 +49,7 @@ fn real_build_has_every_role_and_constant() {
         ("kit.justify_between", 0xB0CAB70),
         ("kit.min_w_0", 0xB0CBDA0),
         ("kit.flex_none", 0xB0CC9F0),
-        ("kit.flex_1", 0xB0CC6F0),
+        ("kit.flex_1", 0xB0CB4F0),
         ("kit.padding", 0xAD3BC00),
         ("kit.rounded", 0xAD3DA30),
         ("kit.border_width", 0xAD3D740),

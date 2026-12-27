@@ -372,7 +372,7 @@ unsafe extern "C-unwind" fn draw_servers(out: *mut Div, list: *mut c_void, windo
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -426,6 +426,11 @@ mod tests {
     unsafe extern "C-unwind" fn new_div(out: *mut Div, _: *const Location<'static>) -> *mut Div {
         (*out).0[0] = 2;
         out
+    }
+
+    /// For tests elsewhere that use the panel's parts, too.
+    pub(in crate::plugins) fn one() -> MutexGuard<'static, ()> {
+        ONE.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(super) fn set_up() -> MutexGuard<'static, ()> {

@@ -31,6 +31,28 @@ impl Choices {
         Choices { file, all }
     }
 
+    /// Reads the file again. If that fails, or it cannot be understood, all stays
+    /// as it is, the file too: somebody may be writing it.
+    pub fn reload(&mut self) -> Result<(), String> {
+        match look(&self.file) {
+            Ok(Some(all)) => self.all = all,
+            Ok(None) => return Err("it is not as it should be".into()),
+            Err(e) => return Err(e.to_string()),
+        }
+        Ok(())
+    }
+
+    /// Where the file is.
+    pub fn home(&self) -> &Path {
+        self.file.parent().unwrap_or(Path::new(""))
+    }
+
+    /// Whether any id that starts like this is on.
+    pub fn any_on(&self, start: &str) -> bool {
+        let on = |(id, on): (&String, &Value)| id.starts_with(start) && *on == Value::Bool(true);
+        self.all.get(PLUGINS).and_then(Value::as_object).is_some_and(|p| p.iter().any(on))
+    }
+
     pub fn is_on(&self, id: &str) -> bool {
         self.all.get(PLUGINS).and_then(|p| p.get(id)) == Some(&Value::Bool(true))
     }
@@ -59,11 +81,27 @@ impl Choices {
 
     /// Turns the plugin on, and saves that the person is shown its notice.
     pub fn agree(&mut self, plugin: &Plugin) -> Result<(), String> {
+        self.agree_all(&[plugin])
+    }
+
+    /// Turns all of them on, and saves that the person is shown their notices.
+    /// All or none: it is one change of the file.
+    pub fn agree_all(&mut self, plugins: &[&Plugin]) -> Result<(), String> {
         self.change(|all| {
-            put(all, PLUGINS, plugin.id, true.into());
-            if let Some(notice) = plugin.notice {
-                put(all, AGREED, plugin.id, notice.into());
+            for plugin in plugins {
+                put(all, PLUGINS, plugin.id, true.into());
+                if let Some(notice) = plugin.notice {
+                    put(all, AGREED, plugin.id, notice.into());
+                }
             }
+        })
+    }
+
+    /// Turns every plugin off, also those that this version does not know.
+    pub fn none(&mut self) -> Result<(), String> {
+        self.change(|all| {
+            let known = all.get_mut(PLUGINS).and_then(Value::as_object_mut);
+            known.into_iter().flat_map(|k| k.values_mut()).for_each(|on| *on = false.into());
         })
     }
 
@@ -119,15 +157,23 @@ fn put(all: &mut Map<String, Value>, group: &str, id: &str, value: Value) {
 /// Nothing, if there is no file. One that cannot be understood is kept aside
 /// and counts as none.
 fn read(file: &Path) -> std::io::Result<Map<String, Value>> {
+    match look(file)? {
+        Some(all) => Ok(all),
+        None => std::fs::rename(file, file.with_extension("json.bad")).map(|_| Map::new()),
+    }
+}
+
+/// `None` if it cannot be understood. Changes nothing.
+fn look(file: &Path) -> std::io::Result<Option<Map<String, Value>>> {
     let bytes = match std::fs::read(file) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(Map::new())),
         Err(e) => return Err(e),
     };
-    match serde_json::from_slice(&bytes) {
-        Ok(Value::Object(all)) if all.get(PLUGINS).is_none_or(Value::is_object) => Ok(all),
-        _ => std::fs::rename(file, file.with_extension("json.bad")).map(|_| Map::new()),
-    }
+    Ok(match serde_json::from_slice(&bytes) {
+        Ok(Value::Object(all)) if all.get(PLUGINS).is_none_or(Value::is_object) => Some(all),
+        _ => None,
+    })
 }
 
 /// Through a second file, so that a crash never leaves half a file.
@@ -182,6 +228,24 @@ mod tests {
         assert!(!Choices::load(&h).is_on("no-track"));
         assert_eq!(std::fs::read_dir(&h).unwrap().count(), 1, "no temporary file is left");
         let _ = std::fs::remove_dir_all(h.parent().unwrap());
+    }
+
+    #[test]
+    fn all_are_turned_on_with_their_notices_or_off() {
+        let h = home("all");
+        write(&h, r#"{ "plugins": { "later": true } }"#);
+        let plugin = |id, notice| Plugin { id, name: "", origin: Origin::TEST, description: "", needs: &[], notice, options: &[], start: |_| Ok(()), status: None };
+        let (a, b) = (plugin("a", None), plugin("b", Some("Tells x.")));
+        let mut c = Choices::load(&h);
+        c.agree_all(&[&a, &b]).unwrap();
+        let c2 = Choices::load(&h);
+        assert!(c2.runs(&a) && c2.runs(&b) && c2.is_on("later"));
+        c.none().unwrap();
+        let c2 = Choices::load(&h);
+        assert!(!["a", "b", "later"].iter().any(|id| c2.is_on(id)), "also one of another version");
+        assert!(c2.agreed(&b), "what was said is not said again");
+        let _ = std::fs::remove_dir_all(&h);
+        c.none().unwrap();
     }
 
     #[test]

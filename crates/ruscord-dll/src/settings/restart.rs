@@ -56,7 +56,7 @@ const LIMIT: Duration = Duration::from_secs(60);
 
 impl Restart {
     pub fn here() -> Option<Restart> {
-        Some(Restart::new(own_file()?.parent()?.to_owned(), std::env::current_exe().ok()?))
+        Some(Restart::new(own_folder()?, std::env::current_exe().ok()?))
     }
 
     pub(super) fn new(ours: PathBuf, discord: PathBuf) -> Restart {
@@ -139,6 +139,11 @@ fn began(process: HANDLE) -> Option<u64> {
     let [a, b, c, d] = &mut t;
     let ok = unsafe { GetProcessTimes(process, a, b, c, d) };
     (ok != 0).then_some(u64::from(t[0].dwHighDateTime) << 32 | u64::from(t[0].dwLowDateTime))
+}
+
+/// Where our DLL is.
+pub(super) fn own_folder() -> Option<PathBuf> {
+    Some(own_file()?.parent()?.to_owned())
 }
 
 fn own_file() -> Option<PathBuf> {

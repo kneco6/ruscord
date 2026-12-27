@@ -166,7 +166,8 @@ fn start_plugins(host: &Host, home: &Path, marker: Marker, after_crash: bool) {
     }
     let choices = Choices::load(home);
     for id in plugins::all_paused(&choices) {
-        log::append(&format!("plugin {id}: paused: its internet warning changed, so it waits to be turned on again"));
+        let what = if plugins::custom::is_id(id) { "file" } else { "internet warning" };
+        log::append(&format!("plugin {id}: paused: its {what} changed, so it waits to be turned on again"));
     }
     for (id, result) in plugins::start_all(&choices, host, marker, after_crash) {
         match result {

@@ -8,7 +8,7 @@ use ruscord_launcher::winver::file_version;
 
 use crate::checks::{before, Problem};
 use crate::steps::{self, Files, Target};
-use crate::view::{Action, Found};
+use crate::view::{Action, Found, INSTALLER};
 use crate::window::Work;
 
 pub(crate) const OPENING: &str = "Opening Discord to check that Ruscord works\u{2026}";
@@ -81,13 +81,16 @@ impl Work for Real {
             }
             Action::Repair => {
                 let root = self.ready()?;
-                say("Checking Ruscord's files and shortcuts\u{2026}");
+                let updates = steps::compared(t) == Some(std::cmp::Ordering::Less);
+                say(if updates { "Updating Ruscord\u{2026}" } else { "Checking Ruscord's files and shortcuts\u{2026}" });
                 let fixed = steps::repair(&*self.files, &root, t)?;
                 say(OPENING);
                 let works = steps::verify(t, &root);
                 self.keep();
                 works?;
-                Ok(if fixed.is_empty() {
+                Ok(if updates {
+                    format!("Ruscord is updated to {INSTALLER} and working.")
+                } else if fixed.is_empty() {
                     "Ruscord is working. Nothing needed fixing.".into()
                 } else {
                     format!("Ruscord is working. Fixed: {}.", fixed.join(", "))

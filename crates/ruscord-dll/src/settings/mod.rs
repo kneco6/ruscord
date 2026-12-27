@@ -10,4 +10,5 @@ pub mod pages;
 pub mod plan;
 pub mod restart;
 pub mod ui;
+pub mod update;
 pub mod window;

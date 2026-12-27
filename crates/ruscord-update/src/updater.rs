@@ -88,6 +88,13 @@ impl Offer {
 #[derive(Debug)]
 pub struct Agreed(Offer);
 
+impl Agreed {
+    /// For another try, after `Error::Busy`. The yes still stands.
+    pub fn again(self) -> Offer {
+        self.0
+    }
+}
+
 /// How the look for a new plugin pack went.
 #[derive(Debug, PartialEq)]
 pub enum Plugins {
@@ -162,6 +169,16 @@ impl Updater {
             }
             None => Ok(None),
         }
+    }
+
+    /// The version that is downloaded and put in place at the next start, if
+    /// it is newer than this one and still whole. Asks nobody, but reads whole
+    /// files.
+    pub fn waiting(&self, running: Version) -> Result<Option<Version>, Error> {
+        let store = self.store(Channel::Ruscord);
+        let s = store.load()?;
+        let newer = |v: &Version| Some(*v) > s.skipped.max(Some(running));
+        Ok(s.ready.filter(newer).filter(|v| store.open(&self.keys, *v).is_ok()))
     }
 
     /// The installed version once more, for Repair: exactly that one, and
@@ -627,6 +644,26 @@ mod tests {
     }
 
     const HOUR: u64 = 60 * 60;
+
+    #[test]
+    fn a_downloaded_version_waits_until_it_is_in_place() {
+        let mut w = World::new();
+        assert_eq!(w.updater.waiting(v(1)), Ok(None));
+        w.release(Channel::Ruscord, 2);
+        let offer = w.updater.check_ruscord(v(1)).unwrap().unwrap();
+        assert_eq!(w.updater.waiting(v(1)), Ok(None), "only offered");
+        let folder = w.updater.download_ruscord(&offer.agreed()).unwrap();
+        w.server.seen();
+        assert_eq!(w.updater.waiting(v(1)), Ok(Some(v(2))));
+        assert_eq!(w.updater.waiting(v(2)), Ok(None), "it runs already");
+        assert_eq!(w.server.seen().len(), 0, "asks nobody");
+        let dll = fs::read(folder.join("ruscord.dll")).unwrap();
+        fs::write(folder.join("ruscord.dll"), "damaged").unwrap();
+        assert_eq!(w.updater.waiting(v(1)), Ok(None), "it would not be used");
+        fs::write(folder.join("ruscord.dll"), dll).unwrap();
+        w.updater.start_ruscord(&w.program(), v(1)).unwrap();
+        assert_eq!(w.updater.waiting(v(2)), Ok(None));
+    }
 
     #[test]
     fn all_programs_together_look_every_six_hours() {

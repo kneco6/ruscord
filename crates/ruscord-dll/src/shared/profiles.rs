@@ -7,7 +7,7 @@ use std::mem::MaybeUninit;
 use std::sync::OnceLock;
 
 use super::later;
-use super::menus::{Strong, Weak};
+use super::menus::{self, Strong, Weak};
 use crate::host::Host;
 use crate::log;
 
@@ -81,6 +81,10 @@ pub fn init(host: &Host) -> Result<(), String> {
 }
 
 pub fn known() -> bool {
+    #[cfg(test)]
+    if testing::READY.get() {
+        return true;
+    }
     DISCORD.get().is_some()
 }
 
@@ -94,6 +98,19 @@ pub unsafe fn open_soon(app: *mut c_void, from: From, whose: Whose) {
     #[cfg(test)]
     testing::ASKED.set(Some((app as usize, from, whose)));
     later::after_update(from.window, app, Box::new(move |window, app| if let Some(d) = DISCORD.get() { d.open(window, app, from.workspace, whose) }));
+}
+
+/// Opens it at once, as Discord's own entry in the menu does.
+///
+/// # Safety
+///
+/// Only in a click on a menu's entry, with what that got.
+pub unsafe fn open_from_menu(click: &menus::Click, workspace: Weak, whose: Whose) {
+    #[cfg(test)]
+    testing::ASKED.set(Some((click.app as usize, From { window: click.window, workspace }, whose)));
+    if let Some(d) = DISCORD.get() {
+        d.open(click.window, click.app, workspace, whose);
+    }
 }
 
 impl Discord {
@@ -118,8 +135,14 @@ pub mod testing {
     use std::cell::Cell;
 
     thread_local! {
-        /// The app, and what `open_soon` got.
+        /// The app, and what was asked for.
         pub static ASKED: Cell<Option<(usize, From, Whose)>> = const { Cell::new(None) };
+        pub(super) static READY: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// As if `init` had found everything, on this thread.
+    pub fn ready() {
+        READY.set(true);
     }
 
     pub const FROM: From = From { window: 0x70 as _, workspace: Weak { entity: [5, 6], counts: 0x77 as _, type_id: [8, 9] } };

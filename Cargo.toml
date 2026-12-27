@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/ruscord-scan", "crates/ruscord-launcher", "crates/ruscord-dll", "crates/ruscord-hook", "crates/ruscord-setup", "crates/ruscord-update"]
+members = ["crates/ruscord-scan", "crates/ruscord-launcher", "crates/ruscord-dll", "crates/ruscord-hook", "crates/ruscord-plugin", "crates/ruscord-setup", "crates/ruscord-update"]
 
 [workspace.package]
 edition = "2021"

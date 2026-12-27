@@ -7,8 +7,9 @@ use std::ffi::c_void;
 
 use super::entry::{NO_ICON, STATIC_TEXT};
 use super::list::on_off;
-use super::message::{Action, Filter, Message, VTable, VTABLE};
+use super::message::{Action, Filter, List, Message, VTable, VTABLE};
 use super::model::Block;
+use crate::plugins::tags;
 use crate::shared::field::{self, Field};
 use crate::shared::icon::{Icon, PutIcon};
 
@@ -116,6 +117,22 @@ pub struct Kit {
     pub one_line: Option<Plain>,
     /// From 0 to 1.
     pub opacity: Option<Pixels>,
+    /// Without it, a link and the main button look like any other.
+    pub accents: Option<Accents>,
+}
+
+/// Colours for what stands out. As in `BoxColors`.
+#[derive(Clone, Copy)]
+pub struct Accents {
+    pub link: u32,
+    pub main: u32,
+    pub main_text: u32,
+}
+
+impl Accents {
+    pub fn map(self, f: impl Fn(u32) -> u32) -> Accents {
+        Accents { link: f(self.link), main: f(self.main), main_text: f(self.main_text) }
+    }
 }
 
 /// Cuts a text after some lines.
@@ -207,16 +224,45 @@ pub enum Shown {
     Text(&'static str),
     /// The card at the top, and whether Discord can be restarted there.
     Notice { warns: bool, title: &'static str, text: &'static str, restart: bool },
-    /// A heading within the page.
-    Section(&'static str),
-    /// The search field.
-    Search,
-    /// What is listed, and whether one can choose now.
-    Filters { now: Filter, open: bool },
+    /// A heading, the text below it, and rows of buttons beside both.
+    Top { title: &'static str, text: &'static str, buttons: &'static [[Button; 2]] },
+    /// What is listed: the search field, if there is one, and the lists.
+    Bar { search: bool, lists: Option<Lists> },
     /// A plugin's card, and what the person must know about the plugin now.
     /// Cards that follow each other stand in two columns.
     Card(Switch, Option<Note>),
     Link(&'static str, Action),
+    /// The card about updates; `news` is for the link to what is new.
+    Update { title: &'static str, text: &'static str, news: bool, button: Option<Button> },
+}
+
+/// What can be chosen from, and what is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lists {
+    pub filter: Filter,
+    /// Those of all plugins; without any there is no list of them.
+    pub tags: &'static [Tag],
+    pub tag: Option<&'static str>,
+    pub open: Option<List>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Tag {
+    pub name: &'static str,
+    /// Unique on the page.
+    pub id: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Button {
+    pub text: &'static str,
+    /// The file of its icon.
+    pub icon: Option<&'static str>,
+    pub action: Action,
+    /// Unique on the page.
+    pub id: &'static str,
+    /// What the person most likely wants.
+    pub main: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,8 +295,7 @@ pub struct Door {
 }
 
 impl Switch {
-    /// With the name and the file of the icon. The information stands last, so
-    /// it is at the same place on every card.
+    /// With the name and the file of the icon.
     fn doors(&self) -> impl Iterator<Item = (Door, &'static str, &'static str)> {
         let settings = self.settings.map(|d| (d, "Settings", "icons/Settings.svg"));
         settings.into_iter().chain(self.info.map(|d| (d, "Information", "icons/CircleInformation.svg")))
@@ -296,8 +341,8 @@ const BODY: u16 = 0x12;
 const BODY_MEDIUM: u16 = 0x13;
 const ROLE_HEADING: u8 = 0x25;
 
-/// Two lines of `SMALL`, as every card's description has.
-const DESCRIPTION: (usize, u8) = (2, 36);
+/// Three lines of `SMALL`, as every card's description has.
+const DESCRIPTION: (usize, u8) = (3, 54);
 /// How visible a card is whose plugin cannot be used.
 const DIMMED: f32 = 0.6;
 
@@ -305,8 +350,14 @@ const DIMMED: f32 = 0.6;
 const FILTERS: [(Filter, &str, &str); 3] =
     [(Filter::All, "Show All", "ruscord-show-all"), (Filter::On, "Show Enabled", "ruscord-show-on"), (Filter::Off, "Show Disabled", "ruscord-show-off")];
 
-/// Of the open list of them, with its border.
-const FILTERS_HEIGHT: u8 = 3 * (20 + 2 * 8) + 2 * 4 + 2;
+/// An open list with more entries than this has them closer together.
+const FEW: usize = 6;
+
+/// Of an entry in an open list: its padding, and with it the height.
+fn entry_size(entries: usize) -> (u8, u8) {
+    let padding = if entries > FEW { 4 } else { 8 };
+    (padding, 20 + 2 * padding)
+}
 
 /// The search field on the Plugins page.
 pub const SEARCH: u8 = 0;
@@ -367,29 +418,29 @@ pub unsafe fn draw(kit: &Kit, page: &[Shown], search: &str, colors: Colors, them
     };
     // Discord's own select is a view that needs a place in one of its screens.
     // This is the field, and the list if it is open.
-    let dropdown = |b: &Boxes, now: Filter, open: bool| {
+    let dropdown = |b: &Boxes, id: &'static str, name: &'static str, which: List, open: bool, entries: &[(&'static str, &'static str, Action, bool)]| {
         let on_click = kit.press.or(kit.on_click)?;
         let new = |id: &str| kit.id.map_or_else(|| (kit.new)(), |set| set((kit.new)(), id.as_ptr(), id.len()));
         let press = |e: El, action: Action| on_click(plain(kit.cursor_pointer, e), Message::of(action).hand_over(), &VTABLE);
-        let (_, name, _) = FILTERS.into_iter().find(|f| f.0 == now)?;
         // With the text of 20 and the border, 40 high.
-        let field = (kit.gap)((kit.flex)(new("ruscord-filter")), (kit.px)(8));
+        let field = (kit.gap)((kit.flex)(new(id)), (kit.px)(8));
         let field = boxed(b, field, 9, b.colors.card, b.colors.border);
-        let name = write((b.min_w_0)((b.flex_1)((kit.new)())), BODY, b.colors.text, name);
+        let name = write(plain(kit.one_line, (b.min_w_0)((b.flex_1)((kit.new)()))), BODY, b.colors.text, name);
         let arrow = write(plain(kit.flex_none, (kit.new)()), BODY, colors.muted, if open { "\u{25B4}" } else { "\u{25BE}" });
-        let field = press((kit.child)((kit.child)(field, name), arrow), Action::Choose);
+        let field = press((kit.child)((kit.child)(field, name), arrow), Action::Choose(which));
         if !open {
             return Some((field, None));
         }
         let list = boxed(b, column((kit.new)(), 0), 4, kit.floats.map_or(b.colors.card, |f| f.background), b.colors.border);
-        let list = FILTERS.into_iter().fold(list, |list, (filter, name, id)| {
-            let mut e = (b.rounded)((b.padding)(new(id), (kit.px)(8)), (kit.px)(4));
+        let (padding, _) = entry_size(entries.len());
+        let list = entries.iter().fold(list, |list, &(name, id, action, chosen)| {
+            let mut e = (b.rounded)((b.padding)(new(id), (kit.px)(padding)), (kit.px)(4));
             let mut color = b.colors.text;
-            if filter == now {
+            if chosen {
                 e = (b.bg)(e, b.colors.secondary);
                 color = b.colors.secondary_text;
             }
-            (kit.child)(list, press(write(e, BODY, color, name), Action::Show(filter)))
+            (kit.child)(list, press(write(e, BODY, color, name), action))
         });
         Some((field, Some(list)))
     };
@@ -411,16 +462,34 @@ pub unsafe fn draw(kit: &Kit, page: &[Shown], search: &str, colors: Colors, them
         }
         Some(press(plain(kit.cursor_pointer, e), Message::of(d.action).hand_over(), &VTABLE))
     };
-    // In a notice.
-    let boxed_button = |name: &'static str, d: Door| {
+    let boxed_button = |name: &'static str, icon: Option<&'static str>, d: Door, main: bool| {
         let Some(b) = &kit.boxes else { return button_with(name, Some(d.id), d.action, None) };
         let (press, id) = (kit.press.or(kit.on_click)?, kit.id?);
+        let accent = kit.accents.filter(|_| main).map(|a| (a.main, a.main_text));
+        let (bg, color) = accent.unwrap_or((b.colors.secondary, b.colors.secondary_text));
         let e = plain(kit.flex_none, id((kit.new)(), d.id.as_ptr(), d.id.len()));
-        let e = (b.bg)((b.rounded)((b.padding)(e, (kit.px)(8)), (kit.px)(8)), b.colors.secondary);
-        let e = write(e, BODY_MEDIUM, b.colors.secondary_text, name);
+        let e = (b.bg)((b.rounded)((b.padding)(e, (kit.px)(8)), (kit.px)(8)), bg);
+        let e = match kit.icons.as_ref().zip(icon) {
+            Some((icons, file)) => {
+                let e = (icons.items_center)((kit.gap)((kit.flex)(e), (kit.px)(6)));
+                let icon = (icons.put)(plain(kit.flex_none, (kit.new)()), &mut Icon::new(file, color, (kit.px)(20)));
+                (kit.child)((kit.child)(e, icon), write((kit.new)(), BODY_MEDIUM, color, name))
+            }
+            None => write(e, BODY_MEDIUM, color, name),
+        };
         Some(press(plain(kit.cursor_pointer, e), Message::of(d.action).hand_over(), &VTABLE))
     };
-    let off_button = |note: Note| note.off.and_then(|d| boxed_button("Keep it off", d));
+    // Blue, as Discord's own that lead to the browser.
+    let link = |t: &'static str, own_id: &'static str, action: Action| {
+        let press = kit.press.or(kit.on_click)?;
+        let mut e = (kit.new)();
+        if let Some(id) = kit.id {
+            e = id(e, own_id.as_ptr(), own_id.len());
+        }
+        let e = write(e, BODY_MEDIUM, kit.accents.map_or(colors.strong, |a| a.link), t);
+        Some(press(plain(kit.cursor_pointer, e), Message::of(action).hand_over(), &VTABLE))
+    };
+    let off_button = |note: Note| note.off.and_then(|d| boxed_button("Keep it off", None, d, false));
     let card = |b: &Boxes, switch_row: SwitchRow, s: &Switch, notice: Option<Note>| {
         let e = (b.min_w_0)((b.flex_1)(column((kit.new)(), 8)));
         let mut e = boxed(b, e, 12, b.colors.card, b.colors.border);
@@ -443,7 +512,7 @@ pub unsafe fn draw(kit: &Kit, page: &[Shown], search: &str, colors: Colors, them
         e = (kit.child)(e, top);
         let mut description = (kit.new)();
         // What no window repeats must be read whole.
-        if let Some(cut) = kit.cut.as_ref().filter(|_| s.info.is_some()) {
+        if let Some(cut) = kit.cut.as_ref().filter(|_| s.doors().next().is_some()) {
             let (lines, height) = DESCRIPTION;
             description = (cut.min_height)((cut.dots)((cut.lines)(description, lines)), (kit.px)(height));
         }
@@ -476,7 +545,26 @@ pub unsafe fn draw(kit: &Kit, page: &[Shown], search: &str, colors: Colors, them
         left = rest;
         let part = match *block {
             Shown::Heading(t) => heading(t, HEADING, "2"),
-            Shown::Section(t) => heading(t, BODY_MEDIUM, "3"),
+            Shown::Top { title, text, buttons } => {
+                let mut left = column((kit.new)(), 4);
+                if let Some(b) = &kit.boxes {
+                    // Takes what the buttons leave, so they stand at the right.
+                    left = (b.min_w_0)((b.flex_1)(left));
+                }
+                let left = (kit.child)(left, heading(title, HEADING, "2"));
+                let left = (kit.child)(left, write((kit.new)(), BODY, colors.muted, text));
+                let rows: Vec<El> = buttons.iter().filter_map(|two| {
+                    let two: Vec<El> = two.iter().filter_map(|b| boxed_button(b.text, b.icon, Door { action: b.action, id: b.id }, b.main)).collect();
+                    (!two.is_empty()).then(|| two.into_iter().fold(row(8), |row, e| (kit.child)(row, e)))
+                }).collect();
+                if rows.is_empty() {
+                    left
+                } else {
+                    let right = rows.into_iter().fold(column(plain(kit.flex_none, (kit.new)()), 8), |all, row| (kit.child)(all, row));
+                    let top = plain(kit.justify_between, plain(kit.items_start, row(16)));
+                    (kit.child)((kit.child)(top, left), right)
+                }
+            }
             Shown::Text(t) => write((kit.new)(), BODY, colors.muted, t),
             Shown::Row(label, value) => side_by_side(label, value),
             Shown::Notice { warns, title, text, restart } => {
@@ -490,34 +578,80 @@ pub unsafe fn draw(kit: &Kit, page: &[Shown], search: &str, colors: Colors, them
                 }
                 e = (kit.child)(e, write((kit.new)(), BODY_MEDIUM, colors.strong, title));
                 e = (kit.child)(e, write((kit.new)(), SMALL, color, text));
-                match restart.then(|| boxed_button("Restart", Door { action: Action::Restart, id: "ruscord-restart" })).flatten() {
+                match restart.then(|| boxed_button("Restart", None, Door { action: Action::Restart, id: "ruscord-restart" }, false)).flatten() {
                     // In a row, or it would be as wide as the card.
                     Some(button) => (kit.child)(e, (kit.child)(row(0), button)),
                     None => e,
                 }
             }
-            Shown::Search => {
-                let field = Field { number: SEARCH, id: "ruscord-plugin-search", text: search, hint: "Search for a plugin..." };
-                let Some(field) = kit.field.as_ref().and_then(|f| field::draw(f, &field, theme)) else { continue };
-                field
-            }
-            Shown::Filters { now, open } => {
-                if let Some(b) = &kit.boxes {
-                    let Some((field, list)) = dropdown(b, now, open) else { continue };
-                    root = match (list, &kit.floats) {
-                        (Some(list), Some(f)) if over.is_none() => {
-                            over = Some(((kit.child)(root, field), (f.full_width)((f.absolute)(list))));
-                            // The page is no shorter than the list.
-                            (f.min_height)(column((kit.new)(), 8), (kit.px)(FILTERS_HEIGHT))
+            Shown::Bar { search: has_search, lists } => {
+                let field = Field { number: SEARCH, id: "ruscord-plugin-search", text: search, hint: "Search for a plugin" };
+                let search = kit.field.as_ref().filter(|_| has_search).and_then(|f| field::draw(f, &field, theme));
+                let Some(b) = &kit.boxes else {
+                    let words = lists.map(|l| FILTERS.map(|(filter, t, id)| button_with(t, Some(id), Action::Show(filter), Some(filter == l.filter))));
+                    let words: Vec<El> = words.into_iter().flatten().flatten().collect();
+                    let words = (!words.is_empty()).then(|| words.into_iter().fold(row(8), |row, e| (kit.child)(row, e)));
+                    root = [search, words].into_iter().flatten().fold(root, |root, e| (kit.child)(root, e));
+                    continue;
+                };
+                // Equal parts of a row, each as high as what is in it.
+                let part = |e: Option<El>| {
+                    let part = (b.min_w_0)((b.flex_1)(column((kit.new)(), 0)));
+                    e.map_or(part, |e| (kit.child)(part, e))
+                };
+                let mut fields = Vec::new();
+                let mut below = Vec::new();
+                let mut height = 0.0;
+                if let Some(l) = lists {
+                    let mut add = |id, name, which, entries: &[(&'static str, &'static str, Action, bool)]| {
+                        let Some((field, list)) = dropdown(b, id, name, which, l.open == Some(which), entries) else { return };
+                        if list.is_some() {
+                            let (_, one) = entry_size(entries.len());
+                            height = (kit.px)(one) * entries.len() as f32 + (kit.px)(2 * 4 + 2);
                         }
-                        (Some(list), _) => (kit.child)(root, (kit.child)((kit.child)(column((kit.new)(), 4), field), list)),
-                        (None, _) => (kit.child)(root, field),
+                        fields.push(field);
+                        below.push(list);
                     };
+                    let filters = FILTERS.map(|(filter, name, id)| (name, id, Action::Show(filter), filter == l.filter));
+                    let name = FILTERS.iter().find(|f| f.0 == l.filter).map_or("", |f| f.1);
+                    add("ruscord-filter", name, List::Filters, &filters);
+                    if !l.tags.is_empty() {
+                        let all = ("All Tags", "ruscord-tag-all", Action::Tag(0), l.tag.is_none());
+                        let tags: Vec<_> = std::iter::once(all).chain(l.tags.iter().map(|t| (t.name, t.id, Action::Tag(tags::number(t.name)), l.tag == Some(t.name)))).collect();
+                        add("ruscord-tags", l.tag.unwrap_or("Filter by Tags"), List::Tags, &tags);
+                    }
+                }
+                // The search stands over the left cards, the lists over the right ones.
+                let halves = |left: Option<Option<El>>, right: Vec<Option<El>>| {
+                    let mut all = row(16);
+                    if let Some(left) = left {
+                        all = (kit.child)(all, part(left));
+                    }
+                    if right.is_empty() {
+                        return all;
+                    }
+                    let right = right.into_iter().fold((b.min_w_0)((b.flex_1)(row(8))), |row, e| (kit.child)(row, part(e)));
+                    (kit.child)(all, right)
+                };
+                if search.is_none() && fields.is_empty() {
                     continue;
                 }
-                let buttons = FILTERS.map(|(filter, t, id)| button_with(t, Some(id), Action::Show(filter), Some(filter == now)));
-                let [Some(a), Some(b), Some(c)] = buttons else { continue };
-                [a, b, c].into_iter().fold(row(8), |row, e| (kit.child)(row, e))
+                let left = search.map(|_| None);
+                let bar = halves(search.map(Some), fields.into_iter().map(Some).collect());
+                if below.iter().all(Option::is_none) {
+                    root = (kit.child)(root, bar);
+                    continue;
+                }
+                let list = halves(left, below);
+                root = match &kit.floats {
+                    Some(f) if over.is_none() => {
+                        over = Some(((kit.child)(root, bar), (f.full_width)((f.absolute)(list))));
+                        // The page is no shorter than the list.
+                        (f.min_height)(column((kit.new)(), 8), height)
+                    }
+                    _ => (kit.child)(root, (kit.child)((kit.child)(column((kit.new)(), 4), bar), list)),
+                };
+                continue;
             }
             Shown::Card(s, notice) => match (kit.switch_row, &kit.boxes) {
                 (Some(switch_row), Some(b)) => {
@@ -546,6 +680,20 @@ pub unsafe fn draw(kit: &Kit, page: &[Shown], search: &str, colors: Colors, them
                 }
                 (None, _) => side_by_side(s.name, on_off(s.on)),
             },
+            Shown::Update { title, text, news, button } => {
+                let mut e = column((kit.new)(), 8);
+                let mut color = colors.muted;
+                if let Some(b) = &kit.boxes {
+                    e = boxed(b, e, 16, b.colors.card, b.colors.border);
+                    color = b.colors.text;
+                }
+                e = (kit.child)(e, write((kit.new)(), BODY_MEDIUM, colors.strong, title));
+                e = (kit.child)(e, write((kit.new)(), BODY, color, text));
+                let news = news.then(|| link("See what's new", "ruscord-whats-new", Action::WhatsNew)).flatten();
+                let button = button.and_then(|b| boxed_button(b.text, b.icon, Door { action: b.action, id: b.id }, b.main));
+                // In rows, or they would be as wide as the card.
+                [news, button].into_iter().flatten().fold(e, |e, part| (kit.child)(e, (kit.child)(row(0), part)))
+            }
             Shown::Link(t, action) => {
                 let Some(link) = button(t, action, None) else { continue };
                 link
@@ -683,6 +831,25 @@ mod tests {
     }
 
     #[test]
+    fn the_card_about_updates() {
+        let button = Button { text: "Update", icon: None, action: Action::Update, id: "ruscord-update", main: true };
+        let card = |news, button| [Shown::Update { title: "New", text: "Do you?", news, button }];
+        let line = outline(&modern(), &card(true, Some(button))).remove(0);
+        let part = |text: &str| line.find(text).unwrap_or_else(|| panic!("{text}: {line}"));
+        // From top to bottom, the link in blue and the button in the main colour.
+        let order = ["text \"New\"", "text \"Do you?\"", "color 0xa", "text \"See what's new\"", "press WhatsNew", "bg 11", "color 0xc", "text \"Update\"", "press Update"].map(part);
+        assert!(order.is_sorted(), "{order:?} {line}");
+        let other = outline(&modern(), &card(false, Some(Button { main: false, ..button }))).remove(0);
+        assert!(other.contains("bg 8") && !other.contains("bg 11") && !other.contains("WhatsNew"), "{other}");
+        assert!(!outline(&modern(), &card(false, None)).remove(0).contains("press"));
+        // Without colours, cards or clicks it is plainer.
+        assert!(outline(&Kit { accents: None, ..modern() }, &card(true, Some(button)))[0].contains("press WhatsNew"));
+        assert!(outline(&full(), &card(true, Some(button)))[0].contains("on_click Update"));
+        let none = outline(&Kit { on_click: None, press: None, ..modern() }, &card(true, Some(button))).remove(0);
+        assert!(none.contains("Do you?") && !none.contains("See what"), "{none}");
+    }
+
+    #[test]
     fn switch_options_match_discords_layout() {
         use std::mem::offset_of;
         assert_eq!((offset_of!(SwitchOpts, spoken_label), offset_of!(SwitchOpts, spoken_description)), (0, 0x18));
@@ -723,6 +890,7 @@ mod tests {
             cut: None,
             one_line: None,
             opacity: None,
+            accents: None,
         }
     }
 
@@ -733,7 +901,7 @@ mod tests {
         let boxes = Boxes { flex_1, min_w_0, padding, rounded, border_width, border_color, bg, colors };
         let cut = Some(Cut { lines, dots, min_height });
         let floats = Some(Floats { absolute, full_width, min_height, background: 7 });
-        Kit { floats, press: Some(press), boxes: Some(boxes), icons: Some(Icons { put: icon, items_center, tooltip: Some(tooltip) }), cut, one_line: Some(one_line), opacity: Some(opacity), ..full() }
+        Kit { floats, press: Some(press), boxes: Some(boxes), icons: Some(Icons { put: icon, items_center, tooltip: Some(tooltip) }), cut, one_line: Some(one_line), opacity: Some(opacity), accents: Some(Accents { link: 10, main: 11, main_text: 12 }), ..full() }
     }
 
     /// What was drawn, as one line for each part of the page: the calls that
@@ -910,7 +1078,7 @@ mod tests {
         let top = [
             r#"new, flex_1, min_w_0, one_line, style 0x13, color 0xffffffff, text "X""#,
             r#"switch ruscord-switch-x ""(X) <- 0 on=1 disabled=0 Toggle(2) spoken="Does x.""#,
-            r#"new, lines 2, dots, min_height 72, style 0xf, color 0x1, text "Does x.""#,
+            r#"new, lines 3, dots, min_height 108, style 0xf, color 0x1, text "Does x.""#,
             GEAR,
             INFO,
         ];
@@ -1032,35 +1200,89 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_filter_is_a_dropdown() {
-        let page = |open| [Shown::Filters { now: Filter::On, open }];
-        const FIELD: &str = "new, id ruscord-filter, flex, gap 16, padding 18, rounded 16, border_width 2, border_color 3, bg 2, new, flex_1, min_w_0, style 0x12, color 0x1, text \"Show Enabled\"";
-        let closed = &outline(&modern(), &page(false))[0];
-        assert!(closed.starts_with(FIELD) && closed.contains("text \"\u{25BE}\"") && closed.ends_with("cursor_pointer, press Choose"), "{closed}");
+    const TAGS: [Tag; 2] = [Tag { name: "Chat", id: "ruscord-tag-Chat" }, Tag { name: "Voice", id: "ruscord-tag-Voice" }];
 
-        let open = &outline(&Kit { floats: None, ..modern() }, &page(true))[0];
-        assert!(open.starts_with(FIELD) && open.contains("text \"\u{25B4}\""), "{open}");
+    fn bar(tag: Option<&'static str>, open: Option<List>) -> Shown {
+        Shown::Bar { search: true, lists: Some(Lists { filter: Filter::On, tags: &TAGS, tag, open }) }
+    }
+
+    #[test]
+    fn the_lists_are_dropdowns() {
+        const FIELD: &str = "new, id ruscord-filter, flex, gap 16, padding 18, rounded 16, border_width 2, border_color 3, bg 2, new, flex_1, min_w_0, one_line, style 0x12, color 0x1, text \"Show Enabled\"";
+        const TAG_FIELD: &str = "new, id ruscord-tags, flex, gap 16, padding 18, rounded 16, border_width 2, border_color 3, bg 2, new, flex_1, min_w_0, one_line, style 0x12, color 0x1, text ";
+        let closed = &outline(&modern(), &[bar(None, None)])[0];
+        assert!(closed.contains(FIELD) && closed.contains(&format!("{TAG_FIELD}\"Filter by Tags\"")), "{closed}");
+        assert_eq!((closed.matches("text \"\u{25BE}\"").count(), closed.matches("cursor_pointer, press Choose").count()), (2, 2), "{closed}");
+        assert!(outline(&modern(), &[bar(Some("Chat"), None)])[0].contains(&format!("{TAG_FIELD}\"Chat\"")));
+
+        let open = &outline(&Kit { floats: None, ..modern() }, &[bar(None, Some(List::Filters))])[0];
+        assert!(open.contains(FIELD) && open.matches("text \"\u{25B4}\"").count() == 1, "{open}");
         let choice = |id: &str, chosen: bool, text: &str, does: &str| {
             let (bg, color) = if chosen { ("bg 8, ", 9) } else { ("", 1) };
             format!("new, id ruscord-show-{id}, padding 16, rounded 8, {bg}style 0x12, color {color:#x}, text {text:?}, cursor_pointer, press Show({does})")
         };
         let at = [choice("all", false, "Show All", "All"), choice("on", true, "Show Enabled", "On"), choice("off", false, "Show Disabled", "Off")]
             .map(|c| open.find(&c).unwrap_or_else(|| panic!("no {c} in {open}")));
-        assert!(open.find("press Choose").unwrap() < at[0] && at[0] < at[1] && at[1] < at[2]);
+        assert!(at[0] < at[1] && at[1] < at[2]);
+        assert!(!open.contains("ruscord-tag-"), "{open}");
+
+        let open = &outline(&Kit { floats: None, ..modern() }, &[bar(Some("Voice"), Some(List::Tags))])[0];
+        let voice = format!("bg 8, style 0x12, color 0x9, text \"Voice\", cursor_pointer, press Tag({})", tags::number("Voice"));
+        assert!(open.contains(&voice) && open.contains("text \"All Tags\", cursor_pointer, press Tag(0)") && !open.contains("ruscord-show-"), "{open}");
 
         for kit in [modern(), full()] {
-            assert!(outline(&Kit { on_click: None, press: None, ..kit }, &page(true)).is_empty(), "nobody can click it");
+            assert!(outline(&Kit { on_click: None, press: None, field: None, ..kit }, &[bar(None, Some(List::Tags))]).is_empty(), "nobody can click it");
+        }
+    }
+
+    #[test]
+    fn a_long_list_stands_closer_together() {
+        assert_eq!((entry_size(3), entry_size(6), entry_size(7)), ((8, 36), (8, 36), (4, 28)));
+        let many: &'static [Tag] = (0..14).map(|n| Tag { name: format!("T{n}").leak(), id: format!("ruscord-tag-T{n}").leak() }).collect::<Vec<_>>().leak();
+        let page = [Shown::Bar { search: true, lists: Some(Lists { filter: Filter::All, tags: many, tag: None, open: Some(List::Tags) }) }];
+        // 15 entries of 28, and the border and padding of the list; twice, as
+        // the fake counts.
+        let below = &outline(&modern(), &page)[1];
+        assert!(below.contains(&format!("min_height {}", 2 * (15 * 28 + 10))), "{below}");
+    }
+
+    #[test]
+    fn the_top_has_its_buttons_at_the_right() {
+        const TWO: [[Button; 2]; 1] = [[
+            Button { text: "Folder", icon: Some("icons/Folder.svg"), action: Action::OpenPluginsFolder, id: "ruscord-folder", main: false },
+            Button { text: "Reload", icon: None, action: Action::Reload, id: "ruscord-reload", main: false },
+        ]];
+        let top = |buttons| [Shown::Top { title: "Plugins", text: "2 of 3 are on.", buttons }];
+        let line = outline(&modern(), &top(&TWO)).remove(0);
+        for part in [
+            r#"text "Plugins""#,
+            r#"color 0x808080ff, text "2 of 3 are on.""#,
+            r#"text "Folder""#,
+            "icon icons/Folder.svg 0x9 40",
+            "press OpenPluginsFolder",
+            r#"new, id ruscord-reload, flex_none, padding 16, rounded 16, bg 8, style 0x13, color 0x9, text "Reload", cursor_pointer, press Reload"#,
+        ] {
+            assert_eq!(line.matches(part).count(), 1, "{part}: {line}");
+        }
+        assert!(!outline(&modern(), &top(&[])).remove(0).contains("press"));
+        let line = outline(&Kit { icons: None, ..modern() }, &top(&TWO)).remove(0);
+        assert!(line.contains(r#"color 0x9, text "Folder", cursor_pointer"#) && !line.contains("icon "), "{line}");
+        let line = outline(&full(), &top(&TWO)).remove(0);
+        assert!(line.contains("on_click Reload") && line.contains("2 of 3 are on."), "{line}");
+        for kit in [modern(), full()] {
+            let line = outline(&Kit { on_click: None, press: None, ..kit }, &top(&TWO)).remove(0);
+            assert!(line.contains("2 of 3 are on.") && !line.contains("Reload"), "{line}");
         }
     }
 
     #[test]
     fn the_open_list_floats_over_what_is_below() {
-        let page = |open| [Shown::Text("above"), Shown::Filters { now: Filter::On, open }, Shown::Text("below"), Shown::Row("a", "b")];
+        let page = |open: bool| [Shown::Text("above"), bar(None, open.then_some(List::Filters)), Shown::Text("below"), Shown::Row("a", "b")];
         let parts = outline(&modern(), &page(true));
         assert_eq!(parts.len(), 3, "{parts:#?}");
-        assert!(parts[0].contains("\"above\"") && parts[1].starts_with("new, id ruscord-filter") && parts[1].contains("bg 7"), "{parts:#?}");
-        assert!(parts[2].starts_with("absolute, full_width, new, flex, flex_col, gap 16, min_height 236, "), "{parts:#?}");
+        assert!(parts[0].contains("\"above\"") && parts[1].contains("id ruscord-filter"), "{parts:#?}");
+        // The list, in a row like that of the fields, so that it is below its own.
+        assert!(parts[1].contains("bg 7") && parts[2].contains("absolute, full_width, new, flex, flex_col, gap 16, min_height 236, "), "{parts:#?}");
         assert!(["\"below\"", "\"a\"", "\"b\""].iter().all(|t| parts[2].contains(t)), "{parts:#?}");
         // The last on the page, so it is over the rest.
         let (_, calls) = drawn(&modern(), &page(true));
@@ -1071,17 +1293,18 @@ mod tests {
 
     #[test]
     fn without_cards_the_filters_are_words() {
-        let line = &outline(&full(), &[Shown::Filters { now: Filter::On, open: false }])[0];
+        let line = &outline(&full(), &[Shown::Bar { search: false, lists: Some(Lists { filter: Filter::On, tags: &TAGS, tag: None, open: None }) }])[0];
         assert!(line.contains(r#"color 0xffffffff, text "Show Enabled", cursor_pointer, on_click Show(On)"#) && line.contains(r#"id ruscord-show-all, style 0x13, color 0x808080ff, text "Show All""#), "{line}");
     }
 
     #[test]
     fn the_search_field_says_what_was_typed() {
         field::tests::LOG.take();
-        let (_, calls) = drawn(&full(), &[Shown::Search]);
+        let (_, calls) = drawn(&full(), &[Shown::Bar { search: true, lists: None }]);
         assert_eq!(calls[5..], ["child 5 <- 9"], "9 is what the fake field returns");
         assert_eq!(field::tests::LOG.take(), [r#"new ruscord-plugin-search "typed""#, "build in 0x77"]);
-        assert!(outline(&Kit { field: None, ..full() }, &[Shown::Search]).is_empty());
+        assert!(outline(&Kit { field: None, ..full() }, &[Shown::Bar { search: true, lists: None }]).is_empty());
+        assert!(outline(&full(), &[Shown::Bar { search: false, lists: None }]).is_empty());
     }
 
     /// The fakes give back what the page hands over, as Discord does when the
@@ -1091,8 +1314,8 @@ mod tests {
         let door = |action| Some(Door { action, id: "ruscord-window-x" });
         let card = |n| Shown::Card(Switch { action: Action::Toggle(n), settings: door(Action::Window(n)), info: door(Action::Info(n)), ..SWITCH }, Some(Note { text: "Tells x.", off: Some(Door { action: Action::KeepOff(n), id: "ruscord-off-x" }) }));
         let page = [
-            Shown::Heading("Plugins"), Shown::Section("Filters"), Shown::Notice { warns: true, title: "T", text: "Text", restart: true }, Shown::Search,
-            Shown::Filters { now: Filter::On, open: true }, Shown::Filters { now: Filter::All, open: false }, card(901), card(902), card(903), Shown::Row("a", "b"), Shown::Link("Log", Action::OpenLogFolder),
+            Shown::Top { title: "Plugins", text: "Text", buttons: &[[Button { text: "Reload", icon: Some("icons/Refresh.svg"), action: Action::Reload, id: "ruscord-reload", main: false }; 2]] },
+            Shown::Notice { warns: true, title: "T", text: "Text", restart: true }, bar(None, Some(List::Tags)), bar(Some("Chat"), None), card(901), card(902), card(903), Shown::Row("a", "b"), Shown::Link("Log", Action::OpenLogFolder),
         ];
         // Of messages that no other test has.
         let ours = || [901, 902, 903].map(|n| [Action::Toggle(n), Action::Window(n), Action::Info(n), Action::KeepOff(n)].map(|a| Message::of(a).count()));
@@ -1104,11 +1327,6 @@ mod tests {
         }
         field::tests::gone();
         assert_eq!(heap::left(), 0);
-    }
-
-    #[test]
-    fn a_section_is_a_smaller_heading() {
-        assert_eq!(outline(&full(), &[Shown::Section("Filters")]), [r#"new, role 0x25, attr aria-level=3, style 0x13, color 0xffffffff, text "Filters""#]);
     }
 
     #[test]

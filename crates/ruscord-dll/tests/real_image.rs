@@ -22,6 +22,7 @@ use ruscord::shared::keys;
 use ruscord::shared::menus::{self, Menu};
 use ruscord::shared::modal;
 use ruscord::shared::own_icons;
+use ruscord::shared::panel_part;
 use ruscord::shared::state;
 use ruscord::shared::hover_bar;
 use ruscord::shared::titlebar::{self, Button};
@@ -55,6 +56,7 @@ const SHARED: &[&[&str]] = &[
     keys::NEEDS,
     modal::NEEDS,
     own_icons::NEEDS,
+    panel_part::NEEDS,
 ];
 
 /// Set for a run that starts the plugins from the last to the first.
@@ -136,6 +138,9 @@ fn hooks_fit_a_real_image() {
 
     let changed = changed(&report, base);
     assert_eq!(changed, hooked().collect(), "our jump is in these, and in no others");
+    // There is none if nothing was logged.
+    let log = std::fs::read_to_string(home.join("logs").join("ruscord.log")).unwrap_or_default();
+    assert!(!log.contains("no menu for Spotify"), "{log}");
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -240,7 +245,7 @@ fn sharing() -> BTreeSet<Vec<&'static str>> {
 
 /// These use `own_icons`, or what that hooks. MessageLogger can do without, so
 /// its needs do not say so.
-const OWN_ICONS: [&str; 3] = ["message-logger", "pin-dms", "platform-indicators"];
+const OWN_ICONS: [&str; 5] = ["game-activity-toggle", "message-logger", "music-controls", "pin-dms", "platform-indicators"];
 /// The one paints what the other has loaded.
 const SAME_PICTURE: [&str; 2] = ["image-zoom", "uncompressed-images"];
 /// These draw in the same rows.

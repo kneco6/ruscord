@@ -7,9 +7,9 @@
 <a href="https://github.com/kneco6/ruscord/releases/latest"><img src="https://img.shields.io/github/v/release/kneco6/ruscord?style=for-the-badge&label=release&labelColor=555&color=e4571b" alt="release"></a> <a href="https://github.com/kneco6/ruscord/releases"><img src="https://img.shields.io/github/downloads/kneco6/ruscord/total?style=for-the-badge&label=downloads&labelColor=555&color=2ea44f" alt="downloads"></a> <a href="https://github.com/kneco6/ruscord/stargazers"><img src="https://img.shields.io/github/stars/kneco6/ruscord?style=for-the-badge&label=stars&labelColor=555&color=d4a017" alt="stars"></a> <a href="https://github.com/kneco6/ruscord/issues"><img src="https://img.shields.io/github/issues/kneco6/ruscord?style=for-the-badge&label=issues&labelColor=555&color=0969da" alt="issues"></a> <a href="#-open-source-and-free"><img src="https://img.shields.io/badge/open%20source-GPL--3.0-8250df?style=for-the-badge&labelColor=555" alt="Open source: GPL-3.0"></a>
 
 Discord Phoenix is Discord's new desktop app, rebuilt in Rust.<br>
-Ruscord is an unofficial mod that brings 25 plugins from Vencord and BetterDiscord to it, written anew in Rust.
+Ruscord is an unofficial mod that brings 28 plugins from Vencord and BetterDiscord to it, written anew in Rust.
 
-<a href="https://github.com/kneco6/ruscord/releases/latest"><img src=".github/assets/button-download.svg" alt="Download for Windows" height="36"></a> <a href="PLUGINS.md"><img src=".github/assets/button-plugins.svg" alt="25 plugins" height="36"></a> <a href="https://github.com/kneco6/ruscord/issues/new/choose"><img src=".github/assets/button-bug.svg" alt="Report a bug" height="36"></a> <a href="CREDITS.md"><img src=".github/assets/button-credits.svg" alt="Credits" height="36"></a>
+<a href="https://github.com/kneco6/ruscord/releases/latest"><img src=".github/assets/button-download.svg" alt="Download for Windows" height="36"></a> <a href="PLUGINS.md"><img src=".github/assets/button-plugins.svg" alt="28 plugins" height="36"></a> <a href="https://github.com/kneco6/ruscord/issues/new/choose"><img src=".github/assets/button-bug.svg" alt="Report a bug" height="36"></a> <a href="CREDITS.md"><img src=".github/assets/button-credits.svg" alt="Credits" height="36"></a>
 
 </div>
 
@@ -30,8 +30,9 @@ Ruscord is an unofficial mod that brings 25 plugins from Vencord and BetterDisco
 
 Enhance your Discord experience, like you know it from Vencord, now in Discord Phoenix.
 
-- 🧩 **25 plugins**, all rebuilt after the originals. [See the full list](PLUGINS.md)
+- 🧩 **28 plugins**, all rebuilt after the originals. [See the full list](PLUGINS.md)
 - 🧼 **A clean start.** Nothing is on until you turn it on
+- 🛠️ **Your own plugins.** [Write one in Rust](docs/custom-plugins.md) and put it into the plugins folder
 - 🔓 **Completely open source and free.** Do whatever you want with it
 - 🔒 **No servers of ours.** Downloads and updates come from GitHub
 - 📁 **Discord's programs stay as they are.** Uninstalling puts its shortcuts back
@@ -42,9 +43,9 @@ Enhance your Discord experience, like you know it from Vencord, now in Discord P
 2. Download `RuscordInstaller.exe` from the [latest release](https://github.com/kneco6/ruscord/releases/latest), run it and click **Install**. It needs no admin rights.
 3. In Discord, open **Settings → Ruscord → Plugins** and turn on what you like.
 
-Once installed, Ruscord stays in Discord however you open it, until you uninstall it. You only need the installer to put it in, repair it or take it out.
+Once installed, Ruscord stays in Discord however you open it, until you uninstall it. You only need the installer to put it in, update it, repair it or take it out.
 
-To repair or remove Ruscord, run the installer again. Your settings stay when you install or repair, and when you uninstall you are asked whether to keep them.
+To update, repair or remove Ruscord, run the installer again. It shows **Update** if it is newer than your Ruscord, and **Repair** if it is the same version. Your settings stay when you install, update or repair, and when you uninstall you are asked whether to keep them.
 
 > [!WARNING]
 > **Client mods are against Discord's rules.** Accounts can be banned for it, and nobody can promise that yours won't be. Don't use Ruscord on an account you can't afford to lose.
@@ -115,9 +116,11 @@ There is no Ruscord server. To look for updates, Ruscord asks GitHub, which sees
 
 While Discord runs, Ruscord asks GitHub every few hours whether there is a newer version. If so, a small window says so, also when Discord itself is too new for the Ruscord you have. Nothing is downloaded until you click **Update**. After that, restart Discord to use it. Your settings stay, and new plugins come with it, turned off.
 
+You can also look yourself: **Settings > Ruscord > About > Check for updates**. It shows the new version with a link to what changed, downloads it when you click **Update**, and restarts Discord for you.
+
 It only accepts files that are signed with the keys of this project. If you click **Later**, it asks again after a later start of Discord.
 
-You can also do it by hand: download the new `RuscordInstaller.exe` from the [releases](https://github.com/kneco6/ruscord/releases), run it and click **Repair**.
+The installer is not needed for that. If something is broken, you can still use it: download the new `RuscordInstaller.exe` from the [releases](https://github.com/kneco6/ruscord/releases), run it and click **Update** or **Repair**, whichever it shows.
 
 </details>
 <details><summary><b>Discord updated and a plugin is gone?</b></summary>

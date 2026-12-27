@@ -114,6 +114,8 @@ pub struct View {
     pub line: String,
     pub install: bool,
     pub repair: bool,
+    /// Repair brings a higher version, and its button says so.
+    pub updates: bool,
     pub uninstall: bool,
     pub extra: Option<Extra>,
     pub busy: bool,
@@ -145,10 +147,15 @@ impl State {
         })
     }
 
+    /// The installed Ruscord is older than this installer.
+    fn updates(&self) -> bool {
+        self.found.installed && self.found.compared == Some(Ordering::Less)
+    }
+
     /// What Repair does if the installed Ruscord has another version.
     fn other_version(&self) -> Option<String> {
         match self.found.compared.filter(|_| self.found.installed)? {
-            Ordering::Less => Some(format!("Repair updates Ruscord to {INSTALLER}.")),
+            Ordering::Less => Some(format!("Update brings Ruscord to {INSTALLER}.")),
             Ordering::Greater => Some("The installed Ruscord is newer; Repair keeps it.".into()),
             Ordering::Equal => None,
         }
@@ -175,6 +182,7 @@ pub fn view(state: &State) -> View {
         line,
         install: free && !installed,
         repair: free && installed,
+        updates: state.updates(),
         uninstall: still && installed,
         extra,
         busy,
@@ -316,12 +324,17 @@ mod tests {
         assert_eq!(line(&with(None, None, Step::Ready)), same, "nothing is known, so nothing is said");
         let older = with(Some("0.0.9"), Some(Ordering::Less), Step::Ready);
         let newer = with(Some("9.0.0"), Some(Ordering::Greater), Step::Ready);
-        let update = format!("Repair updates Ruscord to {INSTALLER}.");
+        let update = format!("Update brings Ruscord to {INSTALLER}.");
         const KEEP: &str = "The installed Ruscord is newer; Repair keeps it.";
         assert_eq!(line(&older), format!("{update} It puts everything else back in place, then opens Discord to check it."));
         assert_eq!(line(&newer), format!("{KEEP} It puts everything else back in place, then opens Discord to check it."));
 
-        // Repair can be clicked here too, and an update may be what helps.
+        assert!(view(&older).updates && view(&older).repair, "the button says Update");
+        for s in [&newer, &state(true, &[], Step::Ready), &with(None, None, Step::Ready), &state(false, &[], Step::Ready)] {
+            assert!(!view(s).updates, "Repair, or Install: {s:?}");
+        }
+
+        // The button can be clicked here too, and an update may be what helps.
         let p = Problem::Unsupported("2.0.1".into());
         for (s, said) in [(&older, update.as_str()), (&newer, KEEP)] {
             let mut s = s.clone();

@@ -1,6 +1,6 @@
 [package]
 name = "ruscord-dll"
-version = "0.1.0"
+version = "1.1.0"
 edition.workspace = true
 license.workspace = true
 description = "The Ruscord mod, loaded into Discord Phoenix"
@@ -16,12 +16,29 @@ harness = false
 
 [dependencies]
 ruscord-hook = { path = "../ruscord-hook" }
+ruscord-plugin = { path = "../ruscord-plugin" }
 ruscord-scan = { path = "../ruscord-scan" }
+ruscord-update = { path = "../ruscord-update" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [dev-dependencies]
 ruscord-scan = { path = "../ruscord-scan", features = ["test-support"] }
+
+# For the players that Windows knows. It finds these functions through COM,
+# which windows-sys does not have.
+[dependencies.windows]
+version = "0.58"
+features = [
+  "Foundation",
+  "Foundation_Collections",
+  "Graphics_Imaging",
+  "Media",
+  "Media_Control",
+  "Storage_Streams",
+  "Win32_Foundation",
+  "Win32_System_WinRT",
+]
 
 [dependencies.windows-sys]
 version = "0.59"
@@ -29,6 +46,7 @@ features = [
   "Win32_Foundation",
   "Win32_Networking_WinHttp",
   "Win32_Security",
+  "Win32_Storage_FileSystem",
   "Win32_System_SystemInformation",
   "Win32_System_SystemServices",
   "Win32_System_Diagnostics_Debug",

@@ -48,7 +48,7 @@ pub const CLICK: &[&str] = &["media.window_session", "media.menu_client"];
 
 /// `core::panic::Location`, as Discord passes one along with every lock.
 #[repr(C)]
-struct Place {
+pub struct Place {
     file: *const u8,
     len: usize,
     line: u32,
@@ -59,7 +59,7 @@ struct Place {
 unsafe impl Sync for Place {}
 
 const FILE: &str = "ruscord\0";
-static PLACE: Place = Place { file: FILE.as_ptr(), len: FILE.len() - 1, line: 1, column: 1 };
+pub static PLACE: Place = Place { file: FILE.as_ptr(), len: FILE.len() - 1, line: 1, column: 1 };
 
 /// A read lock, on the stack. The first word leads to the state.
 type Guard = [usize; 4];

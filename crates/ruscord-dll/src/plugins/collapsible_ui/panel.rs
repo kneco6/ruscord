@@ -22,6 +22,7 @@ use crate::host::Host;
 use crate::log;
 use crate::settings::draw::El;
 use crate::shared::later;
+use crate::shared::panel_part::{self, Part, NO_PART};
 
 #[cfg(test)]
 pub(super) const NEEDS: [&str; 12] = [
@@ -47,9 +48,6 @@ type Contents = unsafe extern "C-unwind" fn(*mut c_void, *const View, *mut c_voi
 type Layout = unsafe extern "C-unwind" fn(El, *mut Parts, *mut c_void) -> El;
 /// The width of both lists as it was kept for this drawing: the workspace, the app.
 type Kept = unsafe extern "C-unwind" fn(*const u8, *const u8) -> f32;
-/// Makes a part above the name: out, its name and how long that is, the
-/// element, which it takes over.
-type MakePart = unsafe extern "C-unwind" fn(*mut Part, *const u8, usize, *mut c_void) -> *mut Part;
 /// Draws the message box: out, the pane, two more, the window, the context.
 type DrawBox = unsafe extern "C-unwind" fn(*mut AnyEl, *const u8, usize, usize, *mut c_void, *mut c_void) -> *mut AnyEl;
 
@@ -112,10 +110,6 @@ struct Node {
     room: usize,
 }
 
-/// A part above the name. There is none if the first word says so.
-#[repr(C)]
-struct Part([usize; 0x168 / 8]);
-const NO_PART: usize = usize::MAX;
 /// These two are no parts of a call or a notice, but belong to the panel.
 const STAY: [&[u8]; 2] = [b"panels-fill", b"clips-nothing-probe"];
 
@@ -148,7 +142,6 @@ static DISCORD: OnceLock<Discord> = OnceLock::new();
 static DRAW_VIEW: AtomicUsize = AtomicUsize::new(0);
 static LAYOUT: AtomicUsize = AtomicUsize::new(0);
 static KEPT: AtomicUsize = AtomicUsize::new(0);
-static MAKE_PART: AtomicUsize = AtomicUsize::new(0);
 static DRAW_BOX: AtomicUsize = AtomicUsize::new(0);
 /// What Discord draws the panel with.
 static CONTENTS: AtomicUsize = AtomicUsize::new(0);
@@ -203,7 +196,8 @@ pub(super) unsafe fn start(host: &Host) -> Result<(), String> {
         pane_kind: host.constant("panel.pane_kind")? as usize,
     });
     host.hook("panel.width", kept as Kept as usize, &KEPT)?;
-    host.hook("panel.part", make_part as MakePart as usize, &MAKE_PART)?;
+    panel_part::init(host)?;
+    panel_part::change(leave_out);
     host.hook("panel.box", draw_box as DrawBox as usize, &DRAW_BOX)?;
     host.hook("panel.layout", layout as Layout as usize, &LAYOUT)?;
     host.hook("panel.view", draw_view as DrawView as usize, &DRAW_VIEW)?;
@@ -304,15 +298,12 @@ unsafe extern "C-unwind" fn kept(workspace: *const u8, app: *const u8) -> f32 {
     if DRAWING.get() { both() } else { width }
 }
 
-unsafe extern "C-unwind" fn make_part(out: *mut Part, name: *const u8, len: usize, element: *mut c_void) -> *mut Part {
-    let original: MakePart = std::mem::transmute(MAKE_PART.load(Ordering::Acquire));
-    let made = original(out, name, len, element);
-    let hides = DRAWING.get() && LOOK.get() == Look::Closed && !name.is_null() && !STAY.contains(&std::slice::from_raw_parts(name, len));
-    if let (true, Some(discord)) = (hides && (*out).0[0] != NO_PART, DISCORD.get()) {
-        (discord.drop_part)(out);
-        (*out).0[0] = NO_PART;
+unsafe fn leave_out(part: *mut Part, name: &[u8]) {
+    let hides = DRAWING.get() && LOOK.get() == Look::Closed && !STAY.contains(&name);
+    if let (true, Some(discord)) = (hides, DISCORD.get()) {
+        (discord.drop_part)(part);
+        (*part).0[0] = NO_PART;
     }
-    made
 }
 
 unsafe extern "C-unwind" fn layout(all: El, parts: *mut Parts, theme: *mut c_void) -> El {
@@ -508,7 +499,7 @@ pub(super) mod tests {
         let mut parts = Vec::new();
         for (n, name) in PARTS.into_iter().enumerate() {
             let mut part = Part([0; 45]);
-            assert_eq!(make_part(&mut part, name.as_ptr(), name.len(), (n + 1) as _), &raw mut part);
+            assert_eq!(panel_part::make(&mut part, name.as_ptr(), name.len(), (n + 1) as _), &raw mut part);
             if part.0[0] != NO_PART {
                 assert_eq!(part.0, [n + 1; 45]);
                 parts.push(name);
@@ -585,7 +576,8 @@ pub(super) mod tests {
         DRAW_VIEW.store(discord_view as DrawView as usize, Ordering::Release);
         LAYOUT.store(discord_layout as Layout as usize, Ordering::Release);
         KEPT.store(discord_kept as Kept as usize, Ordering::Release);
-        MAKE_PART.store(discord_part as MakePart as usize, Ordering::Release);
+        panel_part::set(discord_part);
+        panel_part::change(leave_out);
         DRAW_BOX.store(discord_box as DrawBox as usize, Ordering::Release);
         for flag in [&THERE, &OPEN, &WAS_ON, &UNKNOWN, &AGAIN] {
             flag.store(false, Ordering::Relaxed);

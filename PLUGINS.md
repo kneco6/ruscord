@@ -1,4 +1,4 @@
-# 🧩 All 25 plugins
+# 🧩 All 28 plugins
 
 [← Back to Ruscord](README.md)
 
@@ -22,8 +22,9 @@ Each name on the right leads to the original.
 | Plugin | What it does | Original by |
 |---|---|---|
 | **ImageZoom** | A lens on opened pictures | [Syncxv](https://github.com/Vendicated/Vencord/tree/main/src/plugins/imageZoom) |
+| **ImageDetails** | Name, dimensions and size below pictures, GIFs and videos; click to download | [V (Vendicated)](https://github.com/Vendicated/Vencord/tree/main/src/plugins/imageFilename) |
 | **ReverseImageSearch** | Google, Yandex, SauceNAO, TinEye and more in the right-click menu | [V (Vendicated) and Nuckyz](https://github.com/Vendicated/Vencord/tree/main/src/plugins/reverseImageSearch) |
-| **ViewIcons** | Profile pictures, server icons and banners in full size | [V (Vendicated), TheKodeToad, Nuckyz and verticalsync](https://github.com/Vendicated/Vencord/tree/main/src/plugins/viewIcons) |
+| **ViewIcons** | Profile pictures, server icons and banners, also people's, in full size | [V (Vendicated), TheKodeToad, Nuckyz and verticalsync](https://github.com/Vendicated/Vencord/tree/main/src/plugins/viewIcons) |
 | **UncompressedImages** | Pictures in the chat in full quality | [Knew](https://github.com/Knewest/Uncompressed-Discord-Images) |
 
 ## 👥 People and servers
@@ -52,6 +53,8 @@ Each name on the right leads to the original.
 | Plugin | What it does | Original by |
 |---|---|---|
 | **CollapsibleUI** | Hides the server list and the channel list | [programmer2514](https://github.com/programmer2514/BetterDiscord-CollapsibleUI) |
+| **GameActivityToggle** | A controller next to the microphone: whether others see what you play | [Nuckyz and RuukuLada](https://github.com/Vendicated/Vencord/tree/main/src/plugins/gameActivityToggle) |
+| **MusicControls** | A player above your user panel for YouTube Music, Spotify and others | [V (Vendicated), afn, KraXen72, Av32000 and nin0dev](https://github.com/Vendicated/Vencord/tree/main/src/plugins/spotifyControls) |
 | **NoTrack** | Stops most of the usage events Discord sends | [Cynosphere, V (Vendicated), Nuckyz, arrow and Cramber](https://github.com/Vendicated/Vencord/blob/main/src/plugins/_core/noTrack.ts) |
 | **Experiments** | Shows Discord's hidden Experiments page | [Megumin, V (Vendicated), Nickyux, BanTheNons and Nuckyz](https://github.com/Vendicated/Vencord/tree/main/src/plugins/experiments) |
 

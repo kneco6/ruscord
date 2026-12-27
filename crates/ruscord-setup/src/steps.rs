@@ -263,7 +263,7 @@ fn at_sign_in(t: &Target) -> Result<bool, String> {
     reg::set(&key, SIGN_IN, &value).map(|_| true)
 }
 
-const OLD_INSTALLER: &str = "This installer is older than your Ruscord. Download the current one and click Repair there.";
+const OLD_INSTALLER: &str = "This installer is older than your Ruscord. Download the current one and run that instead.";
 
 /// The version of the installed program. Read from the file itself: Ruscord's
 /// own updates and the way back from one replace nothing else.
@@ -461,6 +461,9 @@ pub(crate) fn uninstall_from(t: &Target, root: Option<DiscordRoot>, agreed: Agre
         let (path, name) = (e.path(), e.file_name().to_string_lossy().to_lowercase());
         let gone = match name.as_str() {
             "cache" | "logs" | "guard" | "update" => std::fs::remove_dir_all(&path).is_ok(),
+            // Custom plugins are the person's own. What only Ruscord put there
+            // goes.
+            "plugins" => agreed.keep_settings || only_the_readme(&path),
             "install.lock" => true,
             _ if name.starts_with("status.") => std::fs::remove_file(&path).is_ok(),
             _ if is_settings(&name) => agreed.keep_settings || std::fs::remove_file(&path).is_ok(),
@@ -475,6 +478,17 @@ pub(crate) fn uninstall_from(t: &Target, root: Option<DiscordRoot>, agreed: Agre
     drop(lock);
     let _ = std::fs::remove_dir(&t.home);
     Ok(left)
+}
+
+/// Removes the folder of the custom plugins if there are none.
+fn only_the_readme(folder: &Path) -> bool {
+    const README: &str = "README.txt";
+    let others = std::fs::read_dir(folder).map(|all| all.flatten().any(|e| e.file_name() != README));
+    if !matches!(others, Ok(false)) {
+        return false;
+    }
+    let _ = std::fs::remove_file(folder.join(README));
+    std::fs::remove_dir(folder).is_ok()
 }
 
 /// Files of the person in Ruscord's data folder, with their `.bad` and `.new`
@@ -1127,6 +1141,23 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn custom_plugins_are_never_deleted() {
+        for (keep_settings, with_one, stays, told) in [(true, true, true, 0), (false, true, true, 1), (true, false, true, 0), (false, false, false, 0)] {
+            let (pc, source, t) = ready();
+            install(&source, &pc.root, &t).unwrap();
+            let folder = t.home.join("plugins");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("README.txt"), "x").unwrap();
+            if with_one {
+                std::fs::create_dir(folder.join("mine")).unwrap();
+            }
+            let left = uninstall_from(&t, Some(pc.root.clone()), Agreed { keep_settings, ..YES }).unwrap();
+            assert_eq!((folder.exists(), left.len()), (stays, told), "{left:?}");
+            assert_eq!(folder.join("mine").exists(), with_one);
+        }
+    }
+
     /// Reads the code of `ruscord.dll`: whoever adds a file to a plugin there
     /// does not think of this program.
     #[test]
@@ -1159,8 +1190,9 @@ pub(crate) mod tests {
             }
         }
         assert!(names.contains("ruscord.json") && names.contains("connections-{account}.json"), "{names:?}");
-        // Not settings: what uninstall removes anyway, and a file of Vencord.
-        let others = ["logs", "guard", "install.json", "settings.json"];
+        // Not settings: what uninstall removes anyway, the custom plugins, and a
+        // file of Vencord.
+        let others = ["logs", "guard", "plugins", "plugin.json", "install.json", "settings.json"];
         let unknown: Vec<_> = names.iter().filter(|n| !others.contains(&n.as_str()) && !is_settings(n)).collect();
         assert!(unknown.is_empty(), "uninstall has to know them: {unknown:?}");
     }

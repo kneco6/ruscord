@@ -135,6 +135,8 @@ pub fn init_after(host: &Host) -> Result<(), String> {
 /// Only on Discord's UI thread, with the window and the app that it has just
 /// given.
 pub unsafe fn after_update(window: *mut c_void, app: *mut c_void, run: Run) {
+    #[cfg(test)]
+    let Some(run) = testing::held(window, app, run) else { return };
     let Some(d) = DISCORD.get() else { return };
     DUE.with_borrow_mut(|all| all.push_back((window, run)));
     (d.defer)(app, std::ptr::dangling_mut::<u64>().cast(), &CALLS_DUE);
@@ -154,6 +156,35 @@ unsafe extern "C-unwind" fn due(_: *mut c_void, app: *mut c_void) {
 unsafe fn is_open(table: *const (*const [*mut c_void; 2], usize), window: *mut c_void) -> bool {
     let (first, len) = table.read();
     !window.is_null() && !first.is_null() && (0..len).any(|n| (*first.add(n))[0] == window)
+}
+
+#[cfg(test)]
+pub mod testing {
+    use super::*;
+
+    type Held = Vec<(*mut c_void, *mut c_void, Run)>;
+    thread_local!(static HELD: RefCell<Option<Held>> = const { RefCell::new(None) });
+
+    pub(super) fn held(window: *mut c_void, app: *mut c_void, run: Run) -> Option<Run> {
+        HELD.with_borrow_mut(|held| match held {
+            Some(all) => {
+                all.push((window, app, run));
+                None
+            }
+            None => Some(run),
+        })
+    }
+
+    /// Runs what was asked for on this thread, and says in which window and
+    /// app. From the first call on it is kept for the next one.
+    pub fn run_due() -> Vec<(usize, usize)> {
+        let all = HELD.replace(Some(Vec::new())).unwrap_or_default();
+        let ran = |(window, app, run): (*mut c_void, *mut c_void, Run)| {
+            run(window, app);
+            (window as usize, app as usize)
+        };
+        all.into_iter().map(ran).collect()
+    }
 }
 
 #[cfg(test)]
